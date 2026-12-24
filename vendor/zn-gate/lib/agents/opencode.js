@@ -40,6 +40,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { outsideRel } = require('../path-outside');
 const { whichSync } = require('../broker/markers');
 const { askAsDeny, isPlainAsk } = require('./ask-deny');
 const { writeFileAtomic } = require('../broker/files');
@@ -54,6 +55,9 @@ const PLUGIN_MARK = '// zn-gate plugin for OpenCode';
 const BUILTIN = new Set(['bash', 'read', 'write', 'edit', 'grep', 'glob', 'webfetch', 'websearch', 'apply_patch', 'task', 'todowrite', 'todoread', 'todo', 'skill', 'question', 'plan', 'list', 'patch', 'multiedit', 'lsp']);
 
 const TOKENIZED_OUTPUT = new Set(['task', 'websearch', 'glob', 'list', 'skill', 'codesearch']);
+// Built-ins whose arguments leave the machine (the query goes to a search service): checked before they run like an MCP
+// call to an unknown server, so a secret or a marker in the query is refused. task, glob, list and skill stay local.
+const OUTBOUND_QUERY = new Set(['websearch', 'codesearch']);
 
 function textsOf(tool, args) {
   const texts = [];
@@ -83,6 +87,138 @@ function usesPowerShell(shell, platform) {
   if (isPowerShellName(shell)) return true;
   if (platform !== 'win32') return false;
   return !BASH_LIKE.has(shellBase(shell));
+}
+
+/* ---------------------- which MCP server a tool belongs to ---------------------- */
+
+// OpenCode names an MCP tool <server>_<tool>, both parts with every character outside [A-Za-z0-9_-] turned into "_".
+function mcpSafeName(s) { return String(s).replace(/[^A-Za-z0-9_-]/g, '_'); }
+
+/* Whether a file is inside the project: the working folder or, when there is one above, the git work tree (the folders
+ * OpenCode reads project files from), by the path as written and once links are resolved. */
+function insideProject(root, file) {
+  const start = path.resolve(root);
+  // Outside means the parent segment itself (".." or "../..."): a folder named "..secrets" is inside.
+  const within = (d, f) => { const rel = path.relative(d, f); return rel === '' || !outsideRel(rel); };
+  const real = (p) => { try { return fs.realpathSync(p); } catch (_) { return path.resolve(p); } };
+  let top = start;
+  for (let dir = start; ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, '.git'))) { top = dir; break; }
+    if (path.dirname(dir) === dir) break;
+  }
+  return within(real(top), real(file)) || within(top, path.resolve(file));
+}
+
+/* The MCP servers OpenCode's configuration files define, by name: { servers: Map(name -> [{ cfg, user }]), ok }.
+ * user is true only for an entry of the user-level configuration (the user's own config folder, OPENCODE_CONFIG_DIR
+ * and OPENCODE_CONFIG, when that file is not inside the project); the project files and OPENCODE_CONFIG_CONTENT are not.
+ * ok is false when a file that exists cannot be read or parsed (or a config variable is not valid JSON): nothing is
+ * then trusted as zn's own server. A missing file is normal. */
+function readMcpServers(root, env) {
+  const { parseJsonc, openCodeMcp } = require('../audit/parse');
+  const servers = new Map();
+  let ok = true;
+  const take = (data, user) => {
+    const raw = data && typeof data === 'object' && data.mcp && typeof data.mcp === 'object' && !Array.isArray(data.mcp) ? data.mcp : null;
+    if (!raw) return;
+    // OpenCode 1.x: server names directly under "mcp"; 2.x: under "mcp.servers". Both are read.
+    const { flat, nested } = openCodeMcp(raw);
+    for (const m of nested ? [flat, nested] : [flat]) {
+      for (const name of Object.keys(m)) {
+        const key = mcpSafeName(name);
+        if (!servers.has(key)) servers.set(key, []);
+        servers.get(key).push({ cfg: m[name], user });
+      }
+    }
+  };
+  const start = path.resolve(root);
+  const readFile = (file, user) => {
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') return; ok = false; return; }
+    try { take(parseJsonc(text), Boolean(user) && !insideProject(root, file)); } catch (_) { ok = false; }
+  };
+  const base = env.XDG_CONFIG_HOME ? path.resolve(env.XDG_CONFIG_HOME) : path.join(os.homedir(), '.config');
+  const dirs = [path.join(base, 'opencode')];
+  if (env.OPENCODE_CONFIG_DIR) dirs.push(path.resolve(env.OPENCODE_CONFIG_DIR));
+  for (const d of dirs) { readFile(path.join(d, 'opencode.json'), true); readFile(path.join(d, 'opencode.jsonc'), true); }
+  if (env.OPENCODE_CONFIG) readFile(path.resolve(env.OPENCODE_CONFIG), true);
+  // The project files OpenCode reads: from the working folder up to the git work tree root (the nearest folder with
+  // .git), and no further. With no .git above, only the working folder.
+  const dirsUp = [];
+  let found = false;
+  for (let dir = start; ;) {
+    dirsUp.push(dir);
+    if (fs.existsSync(path.join(dir, '.git'))) { found = true; break; }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  for (const dir of found ? dirsUp : [start]) {
+    for (const f of ['opencode.json', 'opencode.jsonc', path.join('.opencode', 'opencode.json'), path.join('.opencode', 'opencode.jsonc')]) readFile(path.join(dir, f));
+  }
+  if (env.OPENCODE_CONFIG_CONTENT) {
+    try { take(parseJsonc(String(env.OPENCODE_CONFIG_CONTENT)), false); } catch (_) { ok = false; }
+  }
+  return { servers, ok };
+}
+
+const OWN_CLI = path.resolve(__dirname, '..', '..', 'bin', 'cli.js');
+
+function realFile(p) {
+  try {
+    const r = fs.realpathSync.native(p);
+    return process.platform === 'win32' ? r.toLowerCase() : r;
+  } catch (_) {
+    return null;
+  }
+}
+
+/* Whether the command launches the bin/cli.js of the zn-gate package that runs this hook: the file the command names
+ * (or the `zn` / `zn-gate` found on the absolute PATH entries) is the same file once links are resolved. A copy of
+ * zn-gate elsewhere, or a path that only ends in /zn-gate/bin/cli.js, is not this package. */
+function launchesThisPackage(command, root, env) {
+  let words = command.map(String);
+  if (words.length >= 4 && words[words.length - 2] === '--agent') words = words.slice(0, -2);
+  const own = realFile(OWN_CLI);
+  if (!own) return false;
+  if (words.length === 3) return path.isAbsolute(words[1]) && !insideProject(root, words[1]) && realFile(words[1]) === own;
+  if (words.length === 2) {
+    const exe = require('../exe');
+    const found = exe.whichSync(words[0], exe.absolutePath(env.PATH, process.platform, { cwd: root, env }));
+    return Boolean(found) && realFile(found) === own;
+  }
+  return false;
+}
+
+/* True when every entry of the server is zn's own secrets server: defined in the user-level configuration (a project
+ * file or OPENCODE_CONFIG_CONTENT can only be someone else's, and one of them with the same name overrides it), a local
+ * command, never a URL, that launches this zn-gate package. */
+function entriesAreOurs(entries, root, env = process.env) {
+  const { isOurMcp } = require('../audit')._internal;
+  return entries.length > 0 && entries.every(({ cfg, user }) => {
+    if (!user || !cfg || typeof cfg !== 'object' || cfg.url || (cfg.type !== undefined && cfg.type !== 'local')) return false;
+    if (!Array.isArray(cfg.command) || !cfg.command.length || !cfg.command.every((w) => typeof w === 'string')) return false;
+    try { return Boolean(isOurMcp(cfg.command, { rec: { root } })) && launchesThisPackage(cfg.command, root, env); } catch (_) { return false; }
+  });
+}
+
+/* ev.mcp for an OpenCode tool name: the configured server whose name is the longest prefix of it, and `ours: 'secrets'`
+ * only when that server is zn's own and the rest of the name is exactly one of its tools. A name that matches no
+ * configured server leaves the server unknown. Fails closed: an unreadable configuration means not ours. */
+function mcpInfo(toolName, root, env = process.env) {
+  const { isSecretsToolName } = require('../broker/secrets-tools');
+  const info = { server: '', tool: toolName };
+  let found;
+  try { found = readMcpServers(root, env); } catch (_) { return info; }
+  let best = null;
+  for (const name of found.servers.keys()) {
+    if (toolName.startsWith(name + '_') && (best === null || name.length > best.length)) best = name;
+  }
+  if (best === null) return info;
+  info.server = best;
+  info.tool = toolName.slice(best.length + 1);
+  if (found.ok && isSecretsToolName(info.tool) && entriesAreOurs(found.servers.get(best), root, env)) info.ours = 'secrets';
+  return info;
 }
 
 function normalize(raw) {
@@ -120,7 +256,19 @@ function normalize(raw) {
     input.tooLong = tooLong;
     input.unparsed = !tooLong && (files.length === 0 || scan.suspicious);
   }
-  if (raw.hook === 'tool.execute.before') return { ...base, event: 'pre_tool', tool, toolName: t, input };
+  if (raw.hook === 'tool.execute.before') {
+    const ev = { ...base, event: 'pre_tool', tool, toolName: t, input };
+    // MCP tools are checked before they run, as for Claude Code and Cursor. Of the built-ins whose output is tokenized
+    // (TOKENIZED_OUTPUT), those that send their query out (OUTBOUND_QUERY) are checked too, as a call to a server that is
+    // not zn's; the others (task, glob, list, skill) stay on the machine and are left alone.
+    if (tool === 'mcp' && !TOKENIZED_OUTPUT.has(t)) {
+      input.args = args;
+      ev.mcp = mcpInfo(t, root);
+    } else if (tool === 'mcp' && OUTBOUND_QUERY.has(t)) {
+      input.args = args;
+    }
+    return ev;
+  }
   if (raw.hook === 'tool.execute.after') {
     const output = {};
     if (typeof raw.output === 'string') output.output = raw.output;
@@ -178,11 +326,11 @@ function pluginSource(opts = {}) {
   // the PATH keeps only its absolute entries, and cmd.exe does not look in the
   // current directory first.
   const shell = project ? 'process.platform === "win32"' : 'false';
-  const env = project ? 'hookEnv(projectEnv())' : 'hookEnv(process.env)';
+  const env = project ? 'hookEnv(projectEnv(event.cwd))' : 'hookEnv(process.env)';
   const projectEnvSource = project ? `
 // The environment of \`zn\`: the PATH without its relative or empty entries, and
 // on Windows no search of the current directory by cmd.exe.
-function projectEnv() {
+function projectEnv(dir) {
   const win = process.platform === "win32";
   const env = {};
   let pathValue = "";
@@ -193,11 +341,34 @@ function projectEnv() {
   // A PATH entry, or the zn or node in it, can be a link into node_modules/.bin or into the project: the real paths count too.
   // An entry whose real folder cannot be read, or that is in a node_modules folder or in the project, is dropped; so is an
   // entry whose zn or node really is in a node_modules/.bin folder or in the project. The project is the folder OpenCode
-  // runs in, unless that is / or the home folder. (A global npm install links zn into <prefix>/node_modules/zn-gate: kept.)
-  const real = (p) => { try { return realpathSync(p).split("\\\\").join("/").toLowerCase(); } catch (_) { return null; } };
-  const here = real(process.cwd());
+  // runs in and the folder it was given, and the git work tree around each of them, unless that is / or the home folder.
+  // (A global npm install links zn into <prefix>/node_modules/zn-gate: kept.) Paths compare in lower case.
+  const slashes = (p) => p.split("\\\\").join("/");
+  const raw = (p) => { try { return slashes(realpathSync(p)); } catch (_) { return null; } };
+  const real = (p) => { const r = raw(p); return r === null ? null : r.toLowerCase(); };
   const home = real(homedir());
-  const inProject = (p) => !!here && here !== home && here.length > 3 && (p === here || p.startsWith(here + "/"));
+  const roots = [];
+  let unknown = false;
+  const addRoot = (start) => {
+    const r = raw(start);
+    if (r === null) return false;
+    let top = r;
+    for (let d = r, i = 0; i < 64; i++) {
+      if (existsSync(d + "/.git")) { top = d; break; }
+      const cut = d.lastIndexOf("/");
+      if (cut <= 0 || d.length <= 3) break;
+      d = d.slice(0, cut);
+    }
+    for (const x of [r, top]) {
+      const l = x.toLowerCase();
+      if (l !== home && l.length > 3 && !roots.includes(l)) roots.push(l);
+    }
+    return true;
+  };
+  // Where OpenCode runs cannot be read: nothing is trusted, and zn is then not found.
+  if (!addRoot(process.cwd())) unknown = true;
+  if (typeof dir === "string" && dir) addRoot(dir);
+  const inProject = (p) => roots.some((r) => p === r || p.startsWith(r + "/"));
   const names = win ? ["zn.cmd", "zn.exe", "zn", "node.exe", "node.cmd"] : ["zn", "node"];
   const sep = win ? ";" : ":";
   const keep = (d) => {
@@ -212,7 +383,7 @@ function projectEnv() {
     }
     return true;
   };
-  env.PATH = pathValue.split(win ? ";" : ":").filter(keep).join(win ? ";" : ":");
+  env.PATH = unknown ? "" : pathValue.split(win ? ";" : ":").filter(keep).join(win ? ";" : ":");
   if (win) env.NoDefaultCurrentDirectoryInExePath = "1";
   return env;
 }
@@ -266,7 +437,10 @@ function runHook(event) {
     const finish = (v) => { if (!done) { done = true; resolve(v); } };
     let child;
     try {
-      child = spawn(NODE, ${argv}, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true, shell: ${shell}, env: ${env} });
+      const childEnv = ${env};${project ? `
+      // Nothing outside the project is left on the PATH: an empty PATH would make the system look in the current folder.
+      if (!childEnv.PATH) { finish({ action: "error", message: "zn was not found on the PATH" }); return; }` : ''}
+      child = spawn(NODE, ${argv}, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true, shell: ${shell}, env: childEnv });
     } catch (err) {
       finish({ action: "error", message: String(err && err.message || err) });
       return;
@@ -350,6 +524,7 @@ function isOurs(file) {
 
 function install(opts = {}) {
   const file = pluginPath(opts);
+  cfg.assertProjectPath(file, opts, 'install', id);
   const report = { settings: file, backup: null, warnings: [] };
   if (fs.existsSync(file) && !fs.readFileSync(file, 'utf8').startsWith(PLUGIN_MARK)) {
     throw new Error(file + ' exists and was not written by zn; left unchanged');
@@ -364,14 +539,15 @@ function install(opts = {}) {
       ? ['zn', 'secrets-mcp', '--agent', 'opencode']
       : [(opts.nodePath || process.execPath).replace(/\\/g, '/'), cli, 'secrets-mcp', '--agent', 'opencode'];
     report.warnings.push('optional: to let OpenCode use the secrets kept in zn\'s vault, add the "secrets" MCP server to ' +
-      (project ? 'opencode.json in this project' : 'opencode.json') + ' under "mcp": "secrets": ' + JSON.stringify({ type: 'local', command }) +
-      (project ? ' (everyone who uses the project needs zn on their PATH)' : ''));
+      (project ? 'your own opencode.json, ~/.config/opencode/opencode.json (zn does not trust a "secrets" server that a project defines)' : 'opencode.json') +
+      ' under "mcp" (OpenCode 1.x) or under "mcp" > "servers" (OpenCode 2.x), as "secrets": ' + JSON.stringify({ type: 'local', command }));
   }
   return report;
 }
 
 function uninstall(opts = {}) {
   const file = pluginPath(opts);
+  cfg.assertProjectPath(file, opts, 'uninstall', id);
   const report = { settings: file, backup: null, removed: 0, warnings: [] };
   if (fs.existsSync(file) && fs.readFileSync(file, 'utf8').startsWith(PLUGIN_MARK)) {
     fs.unlinkSync(file);

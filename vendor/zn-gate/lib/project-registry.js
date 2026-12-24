@@ -1,0 +1,129 @@
+'use strict';
+
+/**
+ * The list of projects where `zn hooks install <agent> --project` was run.
+ *
+ * Project hooks live inside the project, so `zn-gate uninstall` cannot find the projects other than the current
+ * folder unless zn remembers them. The list is one private file in zn's home folder (~/.zn/projects.json, or
+ * $ZN_HOME/projects.json): mode 0600, written atomically, no duplicates. It holds absolute project folders and agent
+ * ids only, nothing from the projects' files. It is a convenience: a missing or unreadable list is treated as empty
+ * when reading, and a failure to write it never fails an install. It is never overwritten when it cannot be read.
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const FILE = 'projects.json';
+const MAX_ENTRIES = 500;
+const MAX_BYTES = 256 * 1024;
+
+function registryFile(opts = {}) {
+  const env = opts.env || process.env;
+  const base = env.ZN_HOME ? path.resolve(env.ZN_HOME) : path.join(opts.home || os.homedir(), '.zn');
+  return path.join(base, FILE);
+}
+
+function validEntry(e) {
+  return e && typeof e === 'object' && typeof e.dir === 'string' && path.isAbsolute(e.dir) && e.dir.length < 4096
+    && !/[\0\r\n]/.test(e.dir) && typeof e.agent === 'string' && /^[a-z-]{1,40}$/.test(e.agent);
+}
+
+/**
+ * Reads the list. Returns {entries, error}: a missing file is an empty list with no error; an oversized, unreadable,
+ * non-regular or damaged file is an empty list WITH an error, so a writer can tell "nothing recorded" from "cannot tell".
+ */
+function load(opts = {}) {
+  const file = registryFile(opts);
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile()) return { entries: [], error: 'not a regular file' };
+    if (st.size > MAX_BYTES) return { entries: [], error: 'file is too large' };
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!data || !Array.isArray(data.projects)) return { entries: [], error: 'unexpected content' };
+    const seen = new Set();
+    const entries = [];
+    for (const e of data.projects) {
+      if (!validEntry(e)) continue;
+      const k = e.agent + '\0' + e.dir;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      entries.push({ dir: e.dir, agent: e.agent });
+    }
+    return { entries, error: null };
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { entries: [], error: null };
+    return { entries: [], error: err instanceof SyntaxError ? 'file is damaged' : 'file cannot be read' };
+  }
+}
+
+/** The recorded projects: [{dir, agent}]. A missing, oversized, unreadable or damaged file gives []. */
+function list(opts = {}) {
+  return load(opts).entries;
+}
+
+function save(entries, opts) {
+  const file = registryFile(opts);
+  if (!entries.length) {
+    try { fs.unlinkSync(file); } catch (_) { /* none */ }
+    return;
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = file + '.' + process.pid + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, projects: entries }, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch (_) { /* none */ }
+    throw err;
+  }
+}
+
+const same = (a, b) => a.agent === b.agent && path.resolve(a.dir) === path.resolve(b.dir);
+
+/**
+ * Records a project (absolute folder, agent id). Returns {ok, reason}; never throws. reason is one of 'full' (the list
+ * already holds MAX_ENTRIES projects), 'unreadable' (the existing list cannot be read, so it was left untouched) or
+ * 'write' (anything else).
+ *
+ * Neither case may lose a record. Every recorded project still has zn hooks in it, and the record is the only way
+ * `zn-gate uninstall` finds it. So when the list is full we do NOT evict the oldest entry: we refuse the new one and
+ * let the caller warn about it (the user then has the manual command for that project). The ones already recorded
+ * stay discoverable. Likewise a list that cannot be read is never overwritten: the damaged file stays for the user to
+ * inspect.
+ */
+function tryAdd(dir, agent, opts = {}) {
+  try {
+    const e = { dir: path.resolve(dir), agent };
+    if (!validEntry(e)) return { ok: false, reason: 'write' };
+    const { entries: all, error } = load(opts);
+    if (error) return { ok: false, reason: 'unreadable' };
+    if (all.some((x) => same(x, e))) return { ok: true, reason: null };
+    if (all.length >= MAX_ENTRIES) return { ok: false, reason: 'full' };
+    all.push(e);
+    save(all, opts);
+    return { ok: true, reason: null };
+  } catch (_) {
+    return { ok: false, reason: 'write' };
+  }
+}
+
+/** Records a project. Returns true when it is recorded (or already was); never throws. */
+function add(dir, agent, opts = {}) {
+  return tryAdd(dir, agent, opts).ok;
+}
+
+/** Forgets a project and agent. Returns true when the list no longer holds it; never throws. */
+function remove(dir, agent, opts = {}) {
+  try {
+    const e = { dir: path.resolve(dir), agent };
+    const all = list(opts);
+    if (!all.some((x) => same(x, e))) return true;
+    save(all.filter((x) => !same(x, e)), opts);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+module.exports = { list, add, tryAdd, remove, registryFile, MAX_ENTRIES, MAX_BYTES };

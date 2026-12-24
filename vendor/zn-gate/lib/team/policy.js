@@ -24,7 +24,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 const store = require('../vault/store');
 const { ASTRAL_CLASS } = require('../invisible');
 
@@ -77,18 +76,18 @@ function digestOf(p) {
   const content = Object.assign({}, p);
   delete content.issued_at;
   delete content.expires_at;
-  return crypto.createHash('sha256').update(canonicalJson(content), 'utf8').digest('hex');
+  return require('crypto').createHash('sha256').update(canonicalJson(content), 'utf8').digest('hex');
 }
 
 /** kid = first 16 hex characters of SHA-256 of the raw 32-byte public key. */
 function kidOf(rawB64u) {
-  return crypto.createHash('sha256').update(Buffer.from(rawB64u, 'base64url')).digest('hex').slice(0, 16);
+  return require('crypto').createHash('sha256').update(Buffer.from(rawB64u, 'base64url')).digest('hex').slice(0, 16);
 }
 
 function publicKeyFromRaw(rawB64u) {
   const raw = Buffer.from(String(rawB64u || ''), 'base64url');
   if (raw.length !== 32) throw new Error('Ed25519 public key must be 32 bytes');
-  return crypto.createPublicKey({ key: Buffer.concat([SPKI_ED25519_PREFIX, raw]), format: 'der', type: 'spki' });
+  return require('crypto').createPublicKey({ key: Buffer.concat([SPKI_ED25519_PREFIX, raw]), format: 'der', type: 'spki' });
 }
 
 /** A pinned key as received at join time: {alg: 'Ed25519', kid, key}. */
@@ -188,7 +187,7 @@ function verifyEnvelope(envelope, pin, opts) {
   if (shape) return { ok: false, error: 'invalid policy: ' + shape };
   let good = false;
   try {
-    good = crypto.verify(null, Buffer.from(canonicalJson(envelope.policy), 'utf8'), publicKeyFromRaw(pin.key), Buffer.from(s.sig, 'base64url'));
+    good = require('crypto').verify(null, Buffer.from(canonicalJson(envelope.policy), 'utf8'), publicKeyFromRaw(pin.key), Buffer.from(s.sig, 'base64url'));
   } catch (err) {
     good = false;
   }
@@ -237,7 +236,7 @@ function readJson(file) {
 /* Atomic write, private file. */
 function writeJson(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
+  const tmp = file + '.' + process.pid + '.' + require('crypto').randomBytes(4).toString('hex') + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
   fs.renameSync(tmp, file);
   if (process.platform !== 'win32') { try { fs.chmodSync(file, 0o600); } catch (err) { /* ignore */ } }

@@ -292,7 +292,7 @@ function checkPassphrase(p) {
 async function storeIdentity(identity, opts) {
   const o = opts || {};
   const backend = o.backend || detectBackend();
-  if (!/^AGE-SECRET-KEY-1[0-9A-Z]+$/.test(identity || '')) throw znError(CODES.POLICY_DENIED, 'not an age X25519 identity. Next step: paste the full identity line, which starts with AGE-SECRET-KEY-1.');
+  if (!/^AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]+$/.test(identity || '')) throw znError(CODES.POLICY_DENIED, 'not an age identity. Next step: paste the full identity line, which starts with AGE-SECRET-KEY-PQ-1 or AGE-SECRET-KEY-1.');
   if (backend === 'passphrase') {
     checkPassphrase(o.passphrase);
     store.ensureLayout(o);
@@ -343,7 +343,7 @@ async function loadIdentity(opts) {
 
 /**
  * initIdentity({backend, passphrase, workFactor, home}) -> {backend, recipient, identity}
- * Creates a new X25519 identity and stores it. Refuses to overwrite.
+ * Creates a new hybrid identity (ML-KEM-768 with X25519) and stores it. Refuses to overwrite.
  */
 async function initIdentity(opts) {
   const o = opts || {};

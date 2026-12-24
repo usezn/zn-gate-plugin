@@ -28,7 +28,7 @@
 
 // Version of the type catalogue (secret and PII patterns, validators). Bump it
 // when a pattern, validator or type name changes; see CONTRIBUTING.md.
-const SCRUB_RULES_VERSION = '2026-11-24.2';
+const SCRUB_RULES_VERSION = '2026-12-19.1';
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -634,8 +634,9 @@ const PATTERNS = [
    * one per rule, rewritten for these engines with the same random-body check as the others. */
   { type: 'ONEPASSWORD_SA_TOKEN', hints: ['ops_eyJ'], re: re(NB + 'ops_eyJ[A-Za-z0-9+/]{250,}={0,3}' + NA),
     check: (v) => prefixedRandom(v, /^ops_eyJ/) },
-  { type: 'AGE_SECRET_KEY', hints: ['AGE-SECRET-KEY-1'], re: re(NB + 'AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}' + NA),
-    check: (v) => prefixedRandom(v, /^AGE-SECRET-KEY-1/) },
+  /* AGE-SECRET-KEY-PQ-1 is the hybrid post-quantum identity of age (ML-KEM-768 with X25519). */
+  { type: 'AGE_SECRET_KEY', hints: ['AGE-SECRET-KEY-1', 'AGE-SECRET-KEY-PQ-1'], re: re(NB + 'AGE-SECRET-KEY-(?:PQ-)?1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}' + NA),
+    check: (v) => prefixedRandom(v, /^AGE-SECRET-KEY-(?:PQ-)?1/) },
   { type: 'ALIBABA_KEY_ID', hints: ['LTAI'], re: re(NB + 'LTAI[A-Za-z0-9]{20}' + NA),
     check: (v) => prefixedRandom(v, /^LTAI/) },
   { type: 'ARTIFACTORY_KEY', hints: ['AKCp'], re: re(NB + 'AKCp[A-Za-z0-9]{69}' + NA),

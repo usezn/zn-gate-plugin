@@ -15,7 +15,6 @@
  *
  * Returns { ok: true, via: 'vault' | 'terminal' } or { ok: false, error }.
  */
-const os = require('os');
 const path = require('path');
 
 function refusal(detail) {
@@ -29,10 +28,10 @@ function refusal(detail) {
 function accountVaultClient(io) {
   try {
     const store = require('../vault/store');
-    let own;
-    try { own = path.join(os.userInfo().homedir, '.zn'); } catch (_) { own = path.join(os.homedir(), '.zn'); }
+    const client = require('../vault/client');
+    const own = client.accountHome();
     if (path.resolve(own) === path.resolve(store.paths({}).home)) return null;
-    return require('../vault/client').createClient({ home: own });
+    return client.createClient({ home: own });
   } catch (_) {
     return null;
   }

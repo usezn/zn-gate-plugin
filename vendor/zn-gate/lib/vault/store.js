@@ -18,7 +18,9 @@
  * closed to group and others; anything else is refused. On Windows they get an
  * explicit owner-only access list that is read back (lib/vault/winacl.js).
  *
- * Encryption: age X25519 recipients (age-encryption, by Filippo Valsorda);
+ * Encryption: age recipients (the age-encryption package). New vaults get a hybrid
+ * post-quantum identity (ML-KEM-768 with X25519, `AGE-SECRET-KEY-PQ-1...`); vaults created by
+ * earlier versions keep their X25519 identity (`AGE-SECRET-KEY-1...`) and still open;
  * scrypt recipients for the passphrase fallback. No custom cryptography.
  */
 
@@ -26,7 +28,6 @@ const fs = require('fs');
 const { trimTrailing } = require('../linear-text');
 const os = require('os');
 const path = require('path');
-const crypto = require('crypto');
 const { CODES, znError } = require('../errors');
 const winacl = require('./winacl');
 
@@ -70,7 +71,7 @@ function normalizeProject(project) {
 
 /** Stable, non-reversible file key for a project (hash of its path or id). */
 function projectKey(project) {
-  return crypto.createHash('sha256').update('zn-project-v1\0' + normalizeProject(project)).digest('hex').slice(0, 32);
+  return require('crypto').createHash('sha256').update('zn-project-v1\0' + normalizeProject(project)).digest('hex').slice(0, 32);
 }
 
 function projectFile(project, opts) {
@@ -122,7 +123,7 @@ function loadAge() {
 
 async function generateIdentity() {
   const age = await loadAge();
-  const identity = await age.generateX25519Identity();
+  const identity = await age.generateHybridIdentity();
   const recipient = await age.identityToRecipient(identity);
   return { identity, recipient };
 }
@@ -167,7 +168,7 @@ async function decryptWithPassphrase(passphrase, ciphertext) {
 
 function writePrivateFile(file, data) {
   ensurePrivateDir(path.dirname(file));
-  const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
+  const tmp = file + '.' + process.pid + '.' + require('crypto').randomBytes(6).toString('hex') + '.tmp';
   const fd = fs.openSync(tmp, 'wx', 0o600);
   try {
     fs.writeSync(fd, data);

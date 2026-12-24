@@ -27,7 +27,6 @@
  * directory, which an agent can influence.
  */
 
-const cp = require('child_process');
 const { CODES, znError } = require('../errors');
 
 const SYSTEM_SID = 'S-1-5-18';
@@ -50,7 +49,7 @@ let sidMemo = null; // the account SID, read once per process (real tools only)
 function lower(p) { return String(p).toLowerCase(); }
 
 function defaultRun(file, args, env) {
-  const r = cp.spawnSync(file, args, {
+  const r = require('child_process').spawnSync(file, args, {
     encoding: 'utf8',
     windowsHide: true,
     timeout: TIMEOUT_MS,

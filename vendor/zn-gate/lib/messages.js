@@ -57,6 +57,25 @@ function unknownBackend(name, known) {
 }
 
 /* The command a person types, in the form that works on their machine (`zn`, or the npx form when zn is not on PATH). */
+/* A call whose file addresses zn cannot read is blocked; the cause is the call (too nested, too many values, a file: address),
+   not a new agent format, so the step is about the call. The limits are the ones the path scan really uses. */
+const { MAX_NEST_DEPTH, MAX_NEST_NODES } = require('./nest-limits');
+const UNREADABLE_WRITE_TEXT = 'zn: could not read all the text this write or edit carries (it is nested too deeply or has an unexpected shape), so zn cannot check it and blocked it. Next step: tell the user; send the change as a plain file write or one edit at a time.';
+const UNREADABLE_FILE_ADDRESS = 'zn: could not read a file address in this call, so zn cannot check it and blocked it. ' +
+  'The arguments are nested deeper than ' + MAX_NEST_DEPTH + ' levels, hold more than ' + MAX_NEST_NODES + ' objects, or contain a file: address zn cannot turn into a path. ' +
+  'Next step: ask the agent to send the call again with flatter arguments and each file named as a plain path.';
+const UNREADABLE_MCP_ARGUMENTS = 'zn: this MCP call was blocked because zn could not read every file name in its arguments: they are nested deeper than ' +
+  MAX_NEST_DEPTH + ' levels, hold more than ' + MAX_NEST_NODES + ' objects, or contain a file: address zn cannot turn into a path. ' +
+  'Next step: ask the agent to send the call again with flatter arguments and each file named as a plain path.';
+/* The path scan of an MCP call reads at most this many values (objects, lists, texts and other values together). */
+const MCP_ARGS_MAX_VALUES = 20000;
+const MCP_ARGUMENTS_TOO_LARGE = 'zn: this MCP call was blocked because its arguments hold more than ' + MCP_ARGS_MAX_VALUES +
+  ' values, more than zn reads to look for file names. Next step: ask the agent to send the call again in smaller parts.';
+const MCP_ARGUMENTS_UNCHECKED = 'zn: this MCP call was blocked because zn could not check the file names in its arguments ' +
+  '(the check stopped with an error). Next step: ask the agent to send the call again; if it is blocked again, reinstall zn.';
+const TOO_DEEP_ACTION = 'zn: this action is nested too deeply for zn to check, so it was blocked. ' +
+  'Next step: ask the agent to send the same action with flatter arguments.';
+
 function zn(args) {
   return require('./zn-command').znCommand(args);
 }
@@ -328,11 +347,18 @@ function teamSyncNoNetwork(detail) {
   return withDetails('Could not reach the zn server. Nothing was changed. Check your internet connection and run again: zn team sync', detail);
 }
 
+/* Appended to a block that strict mode caused when the organization's Team subscription is not active. */
+const TEAM_STRICT_NO_SUBSCRIPTION = " This machine is in strict mode because your organization's Team subscription is not active and its last policy expired. Ask your organization owner or admin.";
+
+/* What happens to the audit records while the organization is inactive: they stay here and are sent later. */
+function teamPendingKept(pending) {
+  return pending > 0
+    ? 'Nothing is lost: ' + pending + ' audit record' + (pending === 1 ? ' stays' : 's stay') + ' on this machine and ' + (pending === 1 ? 'is' : 'are') + ' sent when it is active again.'
+    : 'Nothing is lost.';
+}
+
 function teamSyncInactive(pending) {
-  const kept = pending > 0
-    ? 'Nothing is lost: ' + pending + ' audit record' + (pending === 1 ? ' stays' : 's stay') + ' on this machine and ' + (pending === 1 ? 'is' : 'are') + ' sent when it is active again. '
-    : 'Nothing is lost. ';
-  return 'Your organization is not active on zn right now: ask your organization admin. ' + kept + 'Once it is active, run: zn team sync';
+  return 'Your organization is not active on zn right now: ask your organization admin. ' + teamPendingKept(pending) + ' Once it is active, run: zn team sync';
 }
 
 function teamNotACommand(sub) {
@@ -352,11 +378,23 @@ function looksLikeEmailInvite(text) {
 const TEAM_INVITE_NOT_A_JOIN_TOKEN = 'That is the link from your invitation email, not a join token. ' +
   'Open the link to accept the invitation at usezn.com/team, then ask your organization admin for a join token (it starts with znj_) and run: zn team join <token>';
 
+/* The one next step for an organization whose Team subscription is not active: only an admin of the organization can fix it. */
+const TEAM_NO_SUBSCRIPTION_STEP = 'ask an admin of your organization to renew or start the Team plan at usezn.com/pricing';
+
+function teamJoinNoSubscription(detail) {
+  return withDetails('join failed: this organization has no active Team subscription, so this machine was not connected. ' +
+    'Next step: ' + TEAM_NO_SUBSCRIPTION_STEP + ', then run: zn team join <token>', detail);
+}
+
+/* One line for the status of the audit upload when the server answers 402. */
+const TEAM_UPLOAD_NO_SUBSCRIPTION = 'your organization has no active Team subscription: ' + TEAM_NO_SUBSCRIPTION_STEP;
+
 function teamJoinFailed(why) {
   return 'join failed (' + why + '). This machine was not connected.';
 }
 
 module.exports = {
+  UNREADABLE_WRITE_TEXT, UNREADABLE_FILE_ADDRESS, UNREADABLE_MCP_ARGUMENTS, TOO_DEEP_ACTION, MCP_ARGS_MAX_VALUES, MCP_ARGUMENTS_TOO_LARGE, MCP_ARGUMENTS_UNCHECKED,
   agentNote, agentRefusal, notInteractive, PROMPT_CANCELLED, CLIPBOARD_NO_POWERSHELL, clipboardUnreadable, clipboardTimedOut,
   invalidDuration, DURATION_RANGE, unknownBackend, unlockNeedsTerminal, FOREGROUND_NEEDS_TERMINAL,
   PASSPHRASE_NEEDS_TERMINAL, passphraseCancelled, passphraseMismatch, passphraseStdinEmpty, forgetLockFirst, vaultAlreadyUnlocked,
@@ -366,7 +404,7 @@ module.exports = {
   connectFullAccess, connectUnverified, connectSaveFailed, revokeNotReached, connectNoStore, environmentRefusal, isNetworkFailure,
   PINS_USAGE_APPROVE, pinsAgentRefusal, PINS_NEEDS_TERMINAL, PINS_NOT_APPROVED, pinsError,
   TEAM_INVALID_JOIN_TOKEN, TEAM_INVALID_REQUEST, TEAM_NOTHING_TO_APPROVE, TEAM_NOT_ASKED, TEAM_POLICY_UNVERIFIED, TEAM_INVALID_ORG_KEY,
-  teamJoinFailed, looksLikeEmailInvite, TEAM_INVITE_NOT_A_JOIN_TOKEN, TEAM_JOIN_TOKEN_REJECTED, teamJoinTokenRejected, teamJoinNoNetwork, TEAM_JOIN_NO_TOKEN, teamJoinNoPolicyYet,
-  TEAM_REMOVED, teamSyncNoNetwork, teamSyncInactive, teamNotACommand,
+  teamJoinFailed, teamJoinNoSubscription, TEAM_UPLOAD_NO_SUBSCRIPTION, looksLikeEmailInvite, TEAM_INVITE_NOT_A_JOIN_TOKEN, TEAM_JOIN_TOKEN_REJECTED, teamJoinTokenRejected, teamJoinNoNetwork, TEAM_JOIN_NO_TOKEN, teamJoinNoPolicyYet,
+  TEAM_REMOVED, teamSyncNoNetwork, teamSyncInactive, teamPendingKept, TEAM_STRICT_NO_SUBSCRIPTION, teamNotACommand,
   DISCONNECT_UNLOCK_FIRST, disconnectVaultNotRemoved, disconnectKeychainLeft, TROUBLESHOOTING_URL, vaultDamaged,
 };

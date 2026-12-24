@@ -17,7 +17,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { parseJsonc, parseToml } = require('./parse');
+const { parseJsonc, parseToml, openCodeMcp } = require('./parse');
 
 const MAX_FILE = 1024 * 1024;
 const MAX_HASHED = 8 * 1024 * 1024;
@@ -48,9 +48,37 @@ const WHOLE_SINGLE = ['.amazonq/default.mcp.json'];
 const DEVCONTAINER_FILES = ['.devcontainer/devcontainer.json', '.devcontainer.json'];
 const DEVCONTAINER_KEYS = ['initializeCommand', 'onCreateCommand', 'updateContentCommand', 'postCreateCommand', 'postStartCommand', 'postAttachCommand'];
 
-function sha(value) {
-  return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+// Hash format of the baseline file. Version 1 hashed the plain JSON of a value; version 2 hashes a type-tagged form.
+const HASH_VERSION = 2;
+
+/* Version 1 (baselines saved before the tagged form). The earlier zn-gate read every TOML integer as a Number, rounded
+   past 2^53, and hashed that number: a BigInt is hashed as the same rounded Number, so an unchanged value matches. */
+function shaV1(value) {
+  return crypto.createHash('sha256').update(JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? Number(v) : v))).digest('hex');
 }
+
+/* Every value as an array that starts with its type, so no value of one type can be written like a value of another:
+   an inline table { bigint = "1" } is ["o", [["bigint", ["s", "1"]]]] and the integer 1n is ["i", "1"]. Keys are sorted. */
+function tagged(v) {
+  if (v === null) return ['z'];
+  switch (typeof v) {
+    case 'string': return ['s', v];
+    case 'number': return ['n', String(v)];
+    case 'boolean': return ['b', v];
+    case 'bigint': return ['i', v.toString()];
+    case 'object':
+      if (Array.isArray(v)) return ['a', v.map(tagged)];
+      return ['o', Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => [k, tagged(v[k])])];
+    default: return ['u'];
+  }
+}
+
+function shaV2(value) {
+  return crypto.createHash('sha256').update(JSON.stringify(tagged(value))).digest('hex');
+}
+
+// The hash of the surface being built: extractSurface is synchronous, and sets this for one call.
+let sha = shaV2;
 
 function realOf(p) {
   try { return fs.realpathSync.native(p); } catch (_) { return path.resolve(p); }
@@ -196,7 +224,18 @@ function hookCommands(hooks, out, rel) {
   }
 }
 
-function extractSurface(root) {
+/* opts.hashVersion: 1 to hash as a version 1 baseline was saved (to compare with one), else the current version. */
+function extractSurface(root, opts) {
+  const prev = sha;
+  sha = opts && opts.hashVersion === 1 ? shaV1 : shaV2;
+  try {
+    return surfaceOf(root);
+  } finally {
+    sha = prev;
+  }
+}
+
+function surfaceOf(root) {
   const out = {};
   const realRoot = realOf(root);
   const bad = new Set();
@@ -208,7 +247,12 @@ function extractSurface(root) {
   for (const [rel, field] of MCP_FILES) {
     const j = read(rel);
     const servers = j && j[field];
-    if (servers && typeof servers === 'object') for (const name of Object.keys(servers).sort()) out[rel + '#mcp:' + name] = sha(canon(servers[name]));
+    if (servers && typeof servers === 'object') {
+      // OpenCode 2.x keeps its servers under mcp.servers, 1.x directly under mcp.
+      const { flat, nested } = field === 'mcp' ? openCodeMcp(servers) : { flat: servers, nested: null };
+      for (const name of Object.keys(flat).sort()) out[rel + '#mcp:' + name] = sha(canon(flat[name]));
+      if (nested) for (const name of Object.keys(nested).sort()) out[rel + '#mcp.servers:' + name] = sha(canon(nested[name]));
+    }
   }
   for (const rel of SETTINGS_FILES) {
     const j = read(rel);
@@ -275,20 +319,27 @@ function saveBaseline(home, root, surface, now = new Date()) {
   const file = baselinePath(home, root);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = file + '.' + process.pid + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify({ version: 1, approved_at: now.toISOString(), entries: surface }), { mode: 0o600 });
+  fs.writeFileSync(tmp, JSON.stringify({ version: HASH_VERSION, approved_at: now.toISOString(), entries: surface }), { mode: 0o600 });
   fs.renameSync(tmp, file);
   return file;
 }
 
-function loadBaseline(home, root) {
+/* { version, entries } or null. A version 1 baseline is still read: compare it with extractSurface(root, { hashVersion: 1 }),
+   so an update does not report every entry as changed; it is saved as version 2 the next time it is approved. */
+function loadBaselineFile(home, root) {
   try {
     const j = JSON.parse(fs.readFileSync(baselinePath(home, root), 'utf8'));
-    if (!j || j.version !== 1 || !j.entries || typeof j.entries !== 'object' || Array.isArray(j.entries)) return null;
+    if (!j || (j.version !== 1 && j.version !== 2) || !j.entries || typeof j.entries !== 'object' || Array.isArray(j.entries)) return null;
     for (const v of Object.values(j.entries)) if (typeof v !== 'string' || !/^[0-9a-f]{64}$/.test(v)) return null;
-    return j.entries;
+    return { version: j.version, entries: j.entries };
   } catch (_) {
     return null;
   }
 }
 
-module.exports = { extractSurface, diffSurface, baselinePath, saveBaseline, loadBaseline };
+function loadBaseline(home, root) {
+  const f = loadBaselineFile(home, root);
+  return f ? f.entries : null;
+}
+
+module.exports = { extractSurface, diffSurface, baselinePath, saveBaseline, loadBaseline, loadBaselineFile, HASH_VERSION, _internal: { shaV1, shaV2 } };

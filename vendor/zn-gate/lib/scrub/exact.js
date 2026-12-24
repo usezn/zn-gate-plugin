@@ -25,6 +25,7 @@
  */
 
 const fs = require('fs');
+const { readRegularText } = require('../safe-write');
 const { stripInlineComment, trimTrailing, npmAuth, znrulesValue } = require('../linear-text');
 const os = require('os');
 const path = require('path');
@@ -257,10 +258,14 @@ function fromGhHosts(home, env) {
   return out;
 }
 
-/* .znrules: `secret: VALUE` or `secret: NAME=VALUE`. */
+/* .znrules: `secret: VALUE` or `secret: NAME=VALUE`.
+ * Read in full, with no size limit (the rules reader in lib/rules.js reads the whole file too): a `secret:` line
+ * after the first 256 KB must still be scrubbed. Skipping a large file would drop every secret in it without a word,
+ * while the same file's patterns stayed in force. A pipe or other special file is never opened for reading. */
 function fromZnrules(dir) {
   if (!dir) return [];
-  const text = readSmall(path.join(dir, '.znrules'));
+  let text;
+  try { text = readRegularText(path.join(dir, '.znrules')); } catch (err) { return []; }
   if (!text) return [];
   const out = [];
   let n = 0;

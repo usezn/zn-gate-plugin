@@ -32,6 +32,7 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const { readRegularText } = require('./safe-write');
 const os = require('os');
 const path = require('path');
 
@@ -68,7 +69,7 @@ function modeName(m) {
 
 function configMode(dir) {
   try {
-    return modeName(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')).mcpPinning);
+    return modeName(JSON.parse(readRegularText(path.join(dir, 'config.json'))).mcpPinning);
   } catch (_) {
     return null;
   }
@@ -175,7 +176,7 @@ function dict(from) {
 function loadServer(key) {
   let raw;
   try {
-    raw = fs.readFileSync(fileOf(key), 'utf8');
+    raw = readRegularText(fileOf(key));
   } catch (err) {
     if (err.code === 'ENOENT') return null;
     throw err;

@@ -33,10 +33,12 @@
  * prints text that is not JSON or prints {} (no "decision") gets every tool call denied, with an empty
  * reason. So this adapter prints an explicit decision (allow or deny, with a reason) for every event it
  * answers, including when zn itself fails.
- * Not documented (re-read 2026-10-20: the hooks page gives no exit-code or failure semantics, only the timeout):
- * what happens when a hook crashes, times out or cannot start; whether an organization can turn hooks off. So a
- * user install goes through the launcher of lib/agents/launcher.js, which answers a deny JSON itself when the
- * Node.js is gone, and nothing is claimed for a timeout. PostToolUse can only return {}, so zn cannot rewrite or redact tool output here.
+ * Documented (hooks page, read 2026-12-17; on 2026-10-20 it gave no failure semantics): the default timeout is 30 s, and for
+ * user and workspace hooks an execution failure (missing binary, non-zero exit, timeout, invalid JSON, unknown decision)
+ * is logged and ignored, so the call runs; a safety gate must exit 0 with the deny JSON. So every refusal of zn here is
+ * the deny JSON with exit 0 (runner.js refusalExitCode), and a user install goes through the launcher of
+ * lib/agents/launcher.js, which answers a deny JSON itself, also with exit 0, when the Node.js is gone.
+ * Not tested since the page changed: what the current Antigravity does after a failure or a timeout. PostToolUse can only return {}, so zn cannot rewrite or redact tool output here.
  */
 
 const fs = require('fs');
@@ -46,7 +48,7 @@ const { MAX_NEST_DEPTH, MAX_NEST_NODES } = require('../nest-limits');
 const os = require('os');
 const path = require('path');
 const cfg = require('./config-file');
-const launcher = require('./launcher');
+const launcher = () => require('./launcher'); // only installing and removing hooks needs it
 const policy = require('../hooks/policy');
 const { winCommandText } = require('../zn-command');
 
@@ -98,14 +100,17 @@ function pathsOf(args) {
   };
   const add = (k, v) => {
     if (typeof v !== 'string' || !v) return;
-    if (/^file:/i.test(v)) {
+    // A file: URI is decoded whole; one that also holds a list or line separator (file:///p/.env,notes.txt) is split as well, so a
+    // name in the list is checked on its own.
+    const uri = /^file:/i.test(v);
+    if (uri) {
       try { out.push(fileURLToPath(localFileUrl(v))); } catch (_) { bad = true; }
-      return;
+      if (!/[\r\n\u2028\u2029\u0085\t, ]/.test(v)) return;
     }
-    if (/url/i.test(k) && !PATH_KEY_RE.test(k)) return;
+    if (!uri && /url/i.test(k) && !PATH_KEY_RE.test(k)) return;
     // A long value is classified like any other (classifyPath reads long input); a value with line breaks (code, a message) is
     // not one file name: its trimmed whole and each line that starts like a path are checked (pathCandidatesOf).
-    if (v.length > MAX_PATH_LEN || /[\r\n]/.test(v)) { for (const x of require('./copilot').pathCandidatesOf(v)) addName(x); return; }
+    if (uri || v.length > MAX_PATH_LEN || /[\r\n\u2028\u2029\u0085\t, ]/.test(v)) { for (const x of require('./copilot').pathCandidatesOf(v, true, true)) if (!(uri && x === v)) addName(x); return; }
     out.push(v);
   };
   const keyOk = (k) => (PATH_KEY_RE.test(k) || /url/i.test(k)) && !NOT_PATH_KEY_RE.test(k);
@@ -308,7 +313,7 @@ function normalize(raw) {
   if (mcp) {
     const mp = pathsOf(args);
     const e = { ...ev, tool: 'mcp', mcp: { server: mcp[1], tool: mcp[2] }, input: { args, paths: mp.paths, texts: [] } };
-    if (mp.bad) e.unreadable = 'zn: could not read a file address in this call, so zn cannot check it.';
+    if (mp.bad) e.unreadable = require('../messages').UNREADABLE_FILE_ADDRESS;
     return e;
   }
   const cmd = firstString(args, COMMAND_KEYS);
@@ -325,18 +330,20 @@ function normalize(raw) {
       named.paths = [...new Set([...named.paths, ...loose.paths])];
       named.bad = named.bad || loose.bad;
       e.input.alsoPaths = named.paths;
-      if (named.bad && !e.unreadable) e.unreadable = 'zn: could not read a file address in this call, so zn cannot check it.';
+      if (named.bad && !e.unreadable) e.unreadable = require('../messages').UNREADABLE_FILE_ADDRESS;
     }
     return e;
   }
   const { paths, bad } = pathsOf(args);
   const input = { path: paths[0], paths, texts: [], ...(WRITE_TOOLS.has(toolName) ? { alsoReadCheck: true } : {}) };
   const searchDir = toolName === 'grep_search' ? (paths[0] ? path.resolve(cwd, paths[0]) : cwd) : null;
+  if (WRITE_TOOLS.has(toolName)) input.texts = require('./write-texts').writeTexts(args, ['content', 'Content', 'CodeContent', 'codeContent', 'CodeEdit', 'TargetContent', 'ReplacementContent', 'Target', 'Replacement', 'old_string', 'new_string']);
   const kind = (READ_TOOLS.has(toolName) && !NAMES_ONLY_TOOLS.has(toolName)) ? 'read' : NAMES_ONLY_TOOLS.has(toolName) ? 'read_names' : toolName === 'grep_search' ? 'grep' : WRITE_TOOLS.has(toolName) ? 'write' : null;
   if (kind) {
     const e = { ...ev, tool: kind === 'read_names' ? 'read' : kind, input: searchDir ? { ...input, scanDir: searchDir } : input };
-    if (bad) e.unreadable = 'zn: could not read a file address in this call, so zn cannot check it.';
+    if (bad) e.unreadable = require('../messages').UNREADABLE_FILE_ADDRESS;
     else if ((kind === 'read' || kind === 'write') && !paths.length) e.unreadable = 'zn: could not read the file this call uses, so zn cannot check it. Name the file explicitly.';
+    if (e.input.texts && e.input.texts.bad && !e.unreadable) e.unreadable = require('../messages').UNREADABLE_WRITE_TEXT;
     return e;
   }
   // Any other tool that names a file (a viewer, a reader, a future tool) gets the read and write checks on
@@ -347,7 +354,7 @@ function normalize(raw) {
   const all = [...new Set([...paths, ...loose.paths])];
   if (!READ_TOOLS.has(toolName) && (all.length || bad || loose.bad)) {
     const e = { ...ev, tool: 'fileaccess', input: { ...input, path: all[0], paths: all } };
-    if (bad || loose.bad) e.unreadable = 'zn: could not read a file address in this call, so zn cannot check it.';
+    if (bad || loose.bad) e.unreadable = require('../messages').UNREADABLE_FILE_ADDRESS;
     return e;
   }
   return { ...ev, tool: toolName || 'unknown', input: { texts: [] } };
@@ -463,32 +470,34 @@ function commandFor(opts = {}, notes = []) {
   // A project install is shared through the repository, so it names `zn` on the PATH instead of this machine's
   // launcher, with its own guard: a missing zn or node ends in a deny that says how to repair it.
   if ((opts.scope || 'user') === 'project') {
-    return platform === 'win32' ? launcher.windowsScriptCommand(launcher.projectWindowsScript(id)) : launcher.projectShCommand(id);
+    return platform === 'win32' ? launcher().windowsScriptCommand(launcher().projectWindowsScript(id)) : launcher().projectShCommand(id);
   }
   const node = opts.nodePath || process.execPath;
   const runner = opts.runnerPath || cfg.runnerPath();
   if (platform === 'win32') {
-    const script = launcher.windowsScript(id, 'PreToolUse', node, runner);
-    return script ? launcher.windowsScriptCommand(script) : cfg.hookCommandWindows(id, { ...opts, encodedCommand: true });
+    const script = launcher().windowsScript(id, 'PreToolUse', node, runner);
+    return script ? launcher().windowsScriptCommand(script) : cfg.hookCommandWindows(id, { ...opts, encodedCommand: true });
   }
   // Antigravity splits the command on spaces and runs it with no shell, so a quote becomes part of the file name
   // and the hook never starts: the launcher path goes in unquoted. A path that would need quotes cannot be used.
   // No path without spaces: nothing that Antigravity can start can be written, so refuse instead of writing a hook that never runs.
-  const file = launcher.launcherFile(id, opts);
-  if (!launcher.plainPathOk(file)) throw new Error(launcher.spaceMessage(file));
-  const script = launcher.writeLauncher(id, node, runner, { ...opts, deadlineS: launcher.launcherDeadlineS(HOOK_TIMEOUT_S), deadlineSoft: true });
+  const file = launcher().launcherFile(id, opts);
+  if (!launcher().plainPathOk(file)) throw new Error(launcher().spaceMessage(file));
+  const script = launcher().writeLauncher(id, node, runner, { ...opts, deadlineS: launcher().launcherDeadlineS(HOOK_TIMEOUT_S), deadlineSoft: true });
   // Linux: the static launcher first (see static-launcher.js), in the same folder, so its path needs no quotes either.
   const sl = require('./static-launcher');
   const st = sl.useStatic(opts, notes, id);
-  if (st && launcher.plainPathOk(st)) return sl.execParts(st, id, 'PreToolUse', script, ['PreToolUse']).join(' ');
-  return launcher.launcherCommand(script, 'PreToolUse', platform, { plain: true });
+  if (st && launcher().plainPathOk(st)) return sl.execParts(st, id, 'PreToolUse', script, ['PreToolUse']).join(' ');
+  return launcher().launcherCommand(script, 'PreToolUse', platform, { plain: true });
 }
 
 function install(opts = {}) {
   const file = hooksFile(opts);
+  cfg.assertProjectPath(file, opts, 'install', id);
   const notes = [];
   const command = commandFor(opts, notes); // may refuse (a launcher path Antigravity cannot start): before anything is written
   const data = cfg.readJson(file);
+  const plan = cfg.creationPlan(file);
   const report = { settings: file, backup: cfg.backup(file), warnings: [] };
   report.warnings.push(...notes);
   if (report.backup && (opts.scope || 'user') === 'project') report.warnings.push('The backup ' + report.backup + ' sits inside the project: do not commit it.');
@@ -502,10 +511,11 @@ function install(opts = {}) {
   while (data[name] !== undefined) name += '-zn';
   data[name] = { enabled: true, PreToolUse: [{ matcher: MATCHER, hooks: [{ type: 'command', command, timeout: HOOK_TIMEOUT_S }] }] };
   cfg.writeJson(file, data);
+  cfg.saveCreated(file, opts, plan);
   report.warnings.push('zn checks tool calls before they run (PreToolUse): it blocks reads and writes of secret files and shell commands that handle secrets.');
   if ((opts.scope || 'user') === 'project' && !opts.command) report.warnings.push('The project hook runs `zn` from your PATH (zn hook antigravity): every teammate who opens this project in Antigravity needs zn-gate installed. Without it the hook answers a deny that says how to install it, so Antigravity blocks the call instead of running it unchecked. The command is written for this kind of machine (' + ((opts.platform || process.platform) === 'win32' ? 'Windows' : 'macOS and Linux') + '): a teammate on the other kind runs `zn hooks install antigravity --project` in their own copy of the project.');
   report.warnings.push('Antigravity hooks cannot rewrite or redact what a tool returns, so a value printed by a command or a file the agent is allowed to read reaches the model. Keep secrets in the vault.');
-  report.warnings.push(winCommandText('Antigravity does not document what happens when a hook fails or times out. In our tests (Windows, October 2026) a hook that failed to start or answered with something that is not a decision made Antigravity deny every tool call; a timeout was not tested. If the Node.js zn was installed with goes away, the launcher script answers a deny that says how to repair it, and zn itself answers every event with an explicit decision. Run `zn-gate check` to see that the hook works.', opts.platform || process.platform));
+  report.warnings.push(winCommandText('Antigravity says it ignores a hook that fails, exits non-zero or times out, and lets the call run. In our tests (Windows, October 2026) a hook that failed to start or answered with something that is not a decision made Antigravity deny every tool call; we have not repeated that test since. zn answers every event with an explicit decision and prints a refusal as a deny with exit 0, and if the Node.js zn was installed with goes away, the launcher script answers a deny that says how to repair it. Run `zn-gate check` to see that the hook works.', opts.platform || process.platform));
   if (opts.selfCheck) {
     report.selfCheck = selfCheck(command, { ...opts, splitOnSpaces: !opts.command });
     if (!report.selfCheck.ok) {
@@ -522,6 +532,7 @@ function install(opts = {}) {
 
 function uninstall(opts = {}) {
   const file = hooksFile(opts);
+  cfg.assertProjectPath(file, opts, 'uninstall', id);
   const report = { settings: file, backup: null, removed: 0, warnings: [] };
   if (!fs.existsSync(file)) return report;
   const data = cfg.readJson(file);
@@ -529,12 +540,18 @@ function uninstall(opts = {}) {
   if (!stripOurs(data) || JSON.stringify(data) === before) return report;
   report.backup = cfg.backup(file);
   report.removed = 1;
-  if (Object.keys(data).length === 0) fs.unlinkSync(file);
+  if (Object.keys(data).length === 0) {
+    // A file this install created holds nothing of the user's: its backup would only keep a folder alive.
+    const note = cfg.readCreated(file, opts);
+    fs.unlinkSync(file);
+    if (note && note.file && report.backup) { try { fs.unlinkSync(report.backup); } catch (_) { /* kept */ } report.backup = null; }
+  }
   else cfg.writeJson(file, data);
+  cfg.finishCreated(file, opts);
   // The launcher (see commandFor) is shared by every config of this machine: one uninstall leaves it in place,
   // only the machine-wide uninstall (opts.removeLauncher) deletes it.
   if ((opts.scope || 'user') !== 'project' && opts.removeLauncher === true) {
-    try { fs.unlinkSync(launcher.launcherFile(id, opts)); } catch (_) { /* none */ }
+    try { fs.unlinkSync(launcher().launcherFile(id, opts)); } catch (_) { /* none */ }
   }
   return report;
 }

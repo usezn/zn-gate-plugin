@@ -15,6 +15,7 @@
  */
 
 const fs = require('fs');
+const { openRegularRead } = require('../safe-write');
 const path = require('path');
 const crypto = require('crypto');
 
@@ -60,6 +61,15 @@ function macOf(key, record) {
   return crypto.createHmac('sha256', key).update(JSON.stringify(record)).digest('hex');
 }
 
+/* A pipe, a socket or a folder at the log path: say so in one sentence (the code stays EISDIR, as before). */
+function notLog(err) {
+  // ENXIO: a named pipe with no reader cannot be opened for writing without blocking.
+  if (err.code !== 'EISDIR' && err.code !== 'ENOTREG' && err.code !== 'ENXIO') return err;
+  const e = new Error('the audit log is not a regular file');
+  e.code = 'EISDIR';
+  return e;
+}
+
 /*
  * forEachLine(file, fn, {chunkSize, maxLine}) -> boolean (false when the file does not exist)
  * Reads the file in chunks and calls fn(line, lineNo) for every non-empty line,
@@ -75,7 +85,7 @@ function forEachLine(file, fn, opts) {
   const chunkSize = Number.isInteger(o.chunkSize) && o.chunkSize > 0 ? o.chunkSize : 1024 * 1024;
   const maxLine = Number.isInteger(o.maxLine) && o.maxLine > 0 ? o.maxLine : 4 * 1024 * 1024;
   let fd;
-  try { fd = fs.openSync(file, 'r'); } catch (err) { if (err.code === 'ENOENT') return false; throw err; }
+  try { fd = openRegularRead(file); } catch (err) { if (err.code === 'ENOENT') return false; throw notLog(err); }
   try {
     const buf = Buffer.allocUnsafe(chunkSize);
     let parts = [];
@@ -117,12 +127,9 @@ function forEachLine(file, fn, opts) {
 /* Last record of the log (reads only the tail of the file). */
 function lastRecord(file) {
   let fd;
-  try { fd = fs.openSync(file, 'r'); } catch (err) { if (err.code === 'ENOENT') return null; throw err; }
+  try { fd = openRegularRead(file); } catch (err) { if (err.code === 'ENOENT') return null; throw notLog(err); }
   try {
-    const st = fs.fstatSync(fd);
-    // Windows opens a directory for reading without error and reports size 0: that is not an empty log.
-    if (!st.isFile()) { const e = new Error('the audit log is not a regular file'); e.code = 'EISDIR'; throw e; }
-    const size = st.size;
+    const size = fs.fstatSync(fd).size;
     if (size === 0) return null;
     let chunk = 4096;
     for (;;) {
@@ -143,28 +150,67 @@ function lastRecord(file) {
   }
 }
 
+/* Writes data at the end of the log, or nothing: a write that fails part way (a full disk) is cut back to size. */
+function writeWhole(fd, file, data, size) {
+  let done = 0;
+  try {
+    while (done < data.length) done += fs.writeSync(fd, data, done, data.length - done);
+  } catch (err) {
+    if (done > 0) cutBack(fd, file, size);
+    throw err;
+  }
+}
+
+function cutBack(fd, file, size) {
+  try { fs.ftruncateSync(fd, size); return; } catch (err) { /* Windows: a handle opened to append cannot truncate */ }
+  let rw;
+  try {
+    rw = fs.openSync(file, 'r+');
+    const a = fs.fstatSync(fd, { bigint: true });
+    const b = fs.fstatSync(rw, { bigint: true });
+    if (a.ino === b.ino && a.dev === b.dev) fs.ftruncateSync(rw, size);
+  } catch (err) {
+    /* The partial record stays: the next check of the log reports it. */
+  } finally {
+    if (rw !== undefined) fs.closeSync(rw);
+  }
+}
+
 /**
- * append(event, {file, key, knownValues}) -> record
+ * append(events, {file, key, knownValues}) -> the last record written
+ * events: one event, or an array with the events of one change: all of them are written, in order, or none.
  * key: Buffer or hex string (32 bytes). Single writer (the daemon).
  */
-function append(event, opts) {
+function append(events, opts) {
   const o = opts || {};
   const key = Buffer.isBuffer(o.key) ? o.key : Buffer.from(String(o.key || ''), 'hex');
   if (key.length < 32) throw new Error('audit key missing');
   const file = o.file;
-  const last = lastRecord(file);
-  const record = Object.assign(
-    { v: 1, seq: last ? last.seq + 1 : 1, ts: new Date().toISOString() },
-    sanitize(event, o.knownValues),
-    { prev: last ? last.mac : GENESIS },
-  );
-  record.mac = macOf(key, record);
+  let record = lastRecord(file);
+  let lines = '';
+  for (const event of [].concat(events)) {
+    const last = record;
+    record = Object.assign(
+      { v: 1, seq: last ? last.seq + 1 : 1, ts: new Date().toISOString() },
+      sanitize(event, o.knownValues),
+      { prev: last ? last.mac : GENESIS },
+    );
+    record.mac = macOf(key, record);
+    lines += JSON.stringify(record) + '\n';
+  }
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   // Flushed to disk before the vault saves its checkpoint of this record: after a
   // power loss the checkpoint then never points past the end of the log.
-  const fd = fs.openSync(file, 'a', 0o600);
+  let fd;
   try {
-    fs.writeSync(fd, JSON.stringify(record) + '\n');
+    fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NONBLOCK || 0), 0o600);
+  } catch (err) {
+    throw notLog(err);
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw notLog({ code: 'ENOTREG' });
+    writeWhole(fd, file, Buffer.from(lines, 'utf8'), st.size);
     try { fs.fsyncSync(fd); } catch (err) { /* a file system without fsync: keep going */ }
   } finally {
     fs.closeSync(fd);
@@ -173,8 +219,26 @@ function append(event, opts) {
   return record;
 }
 
+/* Transient file system errors: the log could not be read just now (a failing disk, too
+ * many open files, a busy file), which says nothing about what it holds. Only these are a
+ * read error. Everything else stays a tamper finding:
+ * - errors that may come from the content (a SyntaxError, a TypeError, an Error without
+ *   a code);
+ * - a log path that is not a regular file any more (EISDIR, which lastRecord also sets
+ *   for any non-regular file; ENXIO or ENOTREG for a pipe): someone replaced the log;
+ * - EACCES and EPERM: the log is the daemon's own file, created 0600 and never changed
+ *   by zn, so a permission change on it is deliberate, not transient. */
+const READ_ERROR_CODES = new Set(['EIO', 'EMFILE', 'ENFILE', 'EAGAIN', 'EBUSY']);
+
+/* True only for a transient file system read error on the log (see READ_ERROR_CODES). */
+function isReadError(err) {
+  return !!(err && typeof err.code === 'string' && READ_ERROR_CODES.has(err.code));
+}
+
 /**
- * checkHead(file, head) -> {ok, found?, reason?}
+ * checkHead(file, head) -> {ok, found?, reason?, readError?, error?}
+ * readError: the tail could not be read because of a transient IO error (not a finding:
+ * callers must not call it tampering and must not write past a head they could not check).
  * The daemon is the only writer, so the last record in the file must be the
  * one it remembers (sequence number and MAC). A different tail means the log
  * was changed behind the daemon's back. head null: nothing to compare.
@@ -183,7 +247,14 @@ function checkHead(file, head) {
   if (!head) return { ok: true };
   let last;
   try { last = lastRecord(file); } catch (err) {
-    return { ok: false, found: null, reason: 'the last record of the log cannot be read' };
+    // A transient read error (EIO, EMFILE...) says nothing about the content: it is not a finding.
+    if (isReadError(err)) {
+      return { ok: false, readError: true, found: null, reason: 'the last record of the log cannot be read', error: err };
+    }
+    // Anything else is a finding: a line that is not a record any more, a log replaced by a
+    // directory or a pipe, or a permission change on the log.
+    const code = err && typeof err.code === 'string' && /^E[A-Z]+$/.test(err.code) ? ' (' + err.code + ')' : '';
+    return { ok: false, found: null, reason: 'the last record of the log cannot be read' + code };
   }
   if (!last) return { ok: false, found: null, reason: 'the log is empty or missing, but the vault expects ' + head.seq + ' records' };
   if (last.seq === head.seq && typeof head.mac === 'string' && last.mac === head.mac) return { ok: true };
@@ -289,4 +360,4 @@ function read(opts) {
   return limit ? out.slice(-limit) : out;
 }
 
-module.exports = { append, verify, checkHead, read, sanitize, lastRecord, forEachLine, FIELDS, GENESIS };
+module.exports = { append, verify, checkHead, isReadError, read, sanitize, lastRecord, forEachLine, FIELDS, GENESIS };

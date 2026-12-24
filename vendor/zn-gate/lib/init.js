@@ -2,6 +2,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const { outsideRel } = require('./path-outside');
+const { projectFileProblem } = require('./project-file');
 const os = require('os');
 const { fsErrorText } = require('./errors');
 const { configParseError } = require('./config-parse');
@@ -367,7 +369,7 @@ function realOrNull(p) {
 
 function isInside(child, parent) {
   const rel = path.relative(parent, child);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (!outsideRel(rel));
 }
 
 function sameRealDir(a, b) {
@@ -445,9 +447,11 @@ function resolveConfig(filePath, scope) {
   if (scope === 'project') {
     if (!st.isFile()) return { reason: 'config is a symlink or not a regular file' };
     if (st.nlink !== 1) return { reason: 'config has more than one hard link' };
+    // The rule shared with `zn hooks install --project` (lib/project-file.js): no linked folder on the way either.
+    const problem = projectFileProblem(filePath, process.cwd(), { mustExist: true });
+    if (problem) return { reason: problem.kind === 'link' ? 'a folder on the config path is a symlink' : 'config directory is outside the project' };
     const dir = realOrNull(path.dirname(filePath));
-    const cwd = realOrNull(process.cwd());
-    if (!dir || !cwd || !isInside(dir, cwd)) return { reason: 'config directory is outside the project' };
+    if (!dir) return { reason: 'config directory is outside the project' };
     return { target: path.join(dir, path.basename(filePath)), dir };
   }
   const parents = validateHomeParents(filePath);

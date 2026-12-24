@@ -2,16 +2,18 @@
 
 const fs = require('fs');
 const linearRegex = require('./linear-regex');
-const { ZERO_WIDTH_RE, INVISIBLE_ASTRAL_RE, spaceInvisible, spaceInvisibleForMatch } = require('./invisible');
+const { ZERO_WIDTH_RE, INVISIBLE_ASTRAL_RE, spaceInvisible, spaceInvisibleForMatch, spaceJsonEscapes } = require('./invisible');
 const path = require('path');
+const { readRegularText } = require('./safe-write');
 const { envFlag } = require('./env-flag');
+const { monotonicNow, isFresh } = require('./monotonic');
 
 /**
  * zn deterministic rules engine - SINGLE SOURCE OF TRUTH.
- * RULES_VERSION: 2026-11-16.34
+ * RULES_VERSION: 2026-12-22.7
  */
 
-const RULES_VERSION = '2026-11-16.34';
+const RULES_VERSION = '2026-12-22.7';
 
 // Word boundaries are written as explicit ASCII lookarounds, not \b: JavaScript's
 // \b is ASCII-only without the u flag, while Python's is Unicode. A letter such
@@ -357,6 +359,7 @@ const PATH_HOME_VAR_RE = /\$\{(?:env:)?(?:home|userprofile)\}|\$(?:env:)?(?:home
 const PATH_CWD_VAR_RE = /\$\{(?:env:)?pwd\}|\$(?:env:)?pwd(?![a-z0-9_])|%cd%/g;
 const PATH_WORD_SPLIT_RE = /[ \t\r\n\f\v|&;<>()\[\]{}`,]+/;
 const PATH_QUOTE_RE = /["']/g;
+const PATH_LOCALE_QUOTE_RE = /\$"/g;
 const PATH_TILDE_USER_RE = /^~[^/]*/;
 const PATH_DRIVE_RE = /^[a-z]:$/;
 
@@ -393,15 +396,40 @@ function normalizePathWord(word) {
   return (abs ? '/' : '') + out.join('/');
 }
 
+// A name glued to an option or to a sed command, read as a word of its own (sort -o.env, grep -f.env, diff -u.env, sed w.env,
+// sed r.env, sed s/a/b/w.env). Same cases as the hook's withGluedDotenvReadings; -e is left out (it takes a pattern, not a file),
+// and so is a glued name that does not start like a path (-o2, prod.env).
+const PATH_GLUED_OPT_RE = /^-{1,2}(?!e[.~\/\\])[a-z][a-z0-9]*?([.~\/\\].*)$/;
+const PATH_GLUED_SED_RE = /^[wr]([.~\/\\].*)$/;
+// The value of a long option given with an equals sign (sort --output=.env, grep --file=.env, diff --to-file=.env). An option
+// whose name holds "env" (--env-file=.env of node, docker or uv) only loads the file into a program and stays allowed.
+const PATH_EQUALS_OPT_RE = /^--(?![a-z0-9-]*env)[a-z][a-z0-9-]*=(.+)$/;
+const PATH_GLUED_SED_SUBST_RE = /^s([^\w\s\\])(?:\\.|(?!\1)[^\\])*\1(?:\\.|(?!\1)[^\\])*\1[gpiem0-9]*w(.+)$/;
+function gluedPathReadings(word) {
+  const out = [];
+  if (word.length > 4096) return out;
+  const opt = PATH_GLUED_OPT_RE.exec(word);
+  if (opt && word.indexOf('=') < 0) out.push(opt[1]);
+  const eq = PATH_EQUALS_OPT_RE.exec(word);
+  if (eq) out.push(eq[1]);
+  const sed = PATH_GLUED_SED_RE.exec(word);
+  if (sed) out.push(sed[1]);
+  const sub = PATH_GLUED_SED_SUBST_RE.exec(word);
+  if (sub) out.push(sub[2]);
+  return out;
+}
+
 // The path view of a text: its normalized words, one per line.
 function sensitivePathView(text) {
   const lowered = lowerAscii(text).replace(PATH_HOME_VAR_RE, '~').replace(PATH_CWD_VAR_RE, '.');
   const words = [];
   for (const raw of lowered.split(PATH_WORD_SPLIT_RE)) {
     if (!raw) continue;
-    const word = raw.replace(PATH_QUOTE_RE, '');
+    // A $ right before a double quote is a bash locale quote ($"id_rsa"): it is dropped with the quotes.
+    const word = raw.replace(PATH_LOCALE_QUOTE_RE, '"').replace(PATH_QUOTE_RE, '');
     words.push(normalizePathWord(word.replace(/\\/g, '/')));
     if (word.includes('\\')) words.push(normalizePathWord(word.replace(/\\/g, '')));
+    for (const g of gluedPathReadings(word)) words.push(normalizePathWord(g.replace(/\\/g, '/')));
   }
   return words.join('\n');
 }
@@ -437,6 +465,13 @@ function dropCmdCarets(text) {
   }
   return out;
 }
+// Credential files of other tools, named as the hook names them (the same list): .netrc and _netrc, .git-credentials, .pgpass,
+// .docker/config.json, the GitHub CLI hosts file, .kube/config, the Google Cloud and Azure token files, the Zcode provider
+// file and any file in a GnuPG folder, in any directory. ~/.npmrc and ~/.pypirc (registry tokens) are protected only in the
+// home folder: a project .npmrc is read like any file, as in the hook. Not copied: names the hook finds by content (.pem,
+// .key, .p8), by container extension (.p12, .pfx, ...) or by an environment variable.
+const NAMED_SECRET_FILE_RE = /(?:^|[\s"'`(\[@,=\/\\])(?:\.(?:netrc|git-credentials|pgpass)|_netrc|\.docker[\/\\]config\.json|\.config[\/\\]gh[\/\\]hosts\.ya?ml|\.kube[\/\\]config|\.config[\/\\]gcloud[\/\\](?:credentials\.db|access_tokens\.db|application_default_credentials\.json)|\.azure[\/\\](?:accessTokens\.json|msal_token_cache\.json)|\.zcode[\/\\]v2[\/\\]provider_config\.json)(?![A-Za-z0-9_.-])|(?:^|[\s"'`(\[@,=\/\\])(?:\.gnupg|AppData[\/\\]Roaming[\/\\]gnupg)(?![A-Za-z0-9_.-])/i;
+const HOME_SECRET_FILE_RE = /(?:^|[\s"'`(\[@,=\/\\])(?:~|\/home\/[^\t\n\f\r \/]+|\/root|[A-Za-z]:[\/\\]Users[\/\\][^\t\n\f\r \/\\"']+(?: [^\t\n\f\r \/\\"']+)*|%(?:USERPROFILE|HOMEPATH)%|\$env:(?:USERPROFILE|HOME)(?![A-Za-z0-9_])|\$\{?(?:HOME|USERPROFILE)\}?)[\/\\]\.(?:npmrc|pypirc)(?![A-Za-z0-9_.-])/i;
 // %NAME% of a variable the same text sets (set X=.env) is replaced by its value; every other % unit is taken out, as its value is unknown.
 function expandCmdPercent(text) {
   const vars = new Map();
@@ -458,7 +493,9 @@ function cmdReadings(text) {
 }
 
 function testSensitivePathAs(text) {
-  return SENSITIVE_PATH_TEXT_RE.test(text) || SENSITIVE_PATH_RE.test(text) || SENSITIVE_PATH_RE.test(sensitivePathView(text));
+  if (SENSITIVE_PATH_TEXT_RE.test(text) || SENSITIVE_PATH_RE.test(text) || NAMED_SECRET_FILE_RE.test(text) || HOME_SECRET_FILE_RE.test(text)) return true;
+  const view = sensitivePathView(text);
+  return SENSITIVE_PATH_RE.test(view) || NAMED_SECRET_FILE_RE.test(view) || HOME_SECRET_FILE_RE.test(view);
 }
 function testSensitivePath(text) {
   return testSensitivePathAs(text) || cmdReadings(text).some(testSensitivePathAs);
@@ -533,7 +570,8 @@ function strictMode(options, cfg) {
 
 // Local custom rules cache (.znrules or zn.config.json)
 let customConfig = null;
-let lastConfigCheck = 0;
+// monotonic (see ./monotonic): a wall-clock step back must not hold a stale config for longer
+let lastConfigCheck = -Infinity;
 
 class RulesFileError extends Error {}
 
@@ -550,13 +588,77 @@ function jsonPlace(text, err) {
   return `the file is not valid JSON at line ${line}, column ${col}`;
 }
 
+// Keys of zn.config.json that zn reads. A name that is one edit away from one of these is a typo of a
+// protection setting: ignoring it would leave that protection off with no word, so the file is not applied.
+const RULE_FILE_KEYS = ['bannedPatterns', 'forbiddenPaths', 'strict'];
+const rulesNoticesSaid = new Set();
+
+function ruleFileNotice(text) {
+  if (rulesNoticesSaid.has(text)) return;
+  rulesNoticesSaid.add(text);
+  try { process.stderr.write(`zn: ${text}\n`); } catch { /* stderr closed */ }
+}
+
+// Edit distance with a swap of two neighbouring letters counted as one edit ("strcit" is one edit from "strict").
+function editDistance(a, b) {
+  const d = [];
+  for (let i = 0; i <= a.length; i++) { d[i] = [i]; }
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  }
+  return d[a.length][b.length];
+}
+
+// The key zn reads that `name` most likely means, or null (case ignored; one edit for short names, two for long ones).
+function closestRuleKey(name) {
+  const lower = String(name).toLowerCase();
+  let best = null;
+  let bestDist = Infinity;
+  for (const key of RULE_FILE_KEYS) {
+    const dist = editDistance(lower, key.toLowerCase());
+    const limit = key.length <= 6 ? 1 : 2;
+    if (dist <= limit && dist < bestDist) { best = key; bestDist = dist; }
+  }
+  return best;
+}
+
+// `strict` must be true or false. The text "true" or "false" is read as that value (and said once); anything else is
+// an error, so the rules block until fixed instead of strict mode being silently off.
+function readStrict(value, next) {
+  if (value === undefined || value === false) return;
+  if (value === true) { next.strict = true; return; }
+  if (value === 'true' || value === 'false') {
+    ruleFileNotice(`strict in ${next.file} is the text "${value}"; it is read as ${value}. Write it without quotes.`);
+    if (value === 'true') next.strict = true;
+    return;
+  }
+  next.errors.push('strict must be true or false');
+}
+
+function checkUnknownKeys(parsed, next) {
+  for (const key of Object.keys(parsed)) {
+    if (RULE_FILE_KEYS.includes(key) || key === '$schema') continue; // $schema is for editors only
+    const near = closestRuleKey(key);
+    if (near) {
+      next.errors.push(`"${key}" is not a setting zn reads; did you mean "${near}"`);
+    } else {
+      ruleFileNotice(`${next.file} has a key zn does not read ("${key.slice(0, 40)}"); it is ignored. Keys read: ${RULE_FILE_KEYS.join(', ')}.`);
+    }
+  }
+}
+
 // Reads the project's rules into a new object. Nothing is applied until the whole
 // file has been read and every pattern has been checked: a file that cannot be read,
 // is not valid JSON, or holds a pattern that is not accepted (see lib/linear-regex.js)
 // gives a config with `errors`, and the rules then block until the file is fixed.
 function loadCustomConfig(forceReload = false) {
-  const now = Date.now();
-  if (!forceReload && customConfig !== null && now - lastConfigCheck < 5000) {
+  const now = monotonicNow();
+  if (!forceReload && customConfig !== null && isFresh(lastConfigCheck, 5000, now)) {
     return customConfig;
   }
   lastConfigCheck = now;
@@ -583,8 +685,10 @@ function loadCustomConfig(forceReload = false) {
     try {
       let text;
       try {
-        text = fs.readFileSync(file, 'utf8');
+        // Never blocks: a named pipe, socket or device is refused instead of being waited on (lib/safe-write.js).
+        text = readRegularText(file);
       } catch (err) {
+        if (err && err.code === 'ENOTREG') throw new RulesFileError('it is not a regular file, so zn-gate did not read it');
         throw new RulesFileError(`the file cannot be read (${err && err.code ? err.code : 'error'})`);
       }
       if (file.endsWith('.json')) {
@@ -607,7 +711,8 @@ function loadCustomConfig(forceReload = false) {
           }
           next.forbiddenPaths = parsed.forbiddenPaths;
         }
-        if (parsed.strict === true) next.strict = true;
+        readStrict(parsed.strict, next);
+        checkUnknownKeys(parsed, next);
       } else {
         text.split('\n').forEach((raw, k) => {
           const line = raw.trim();
@@ -670,6 +775,43 @@ const WRAP_BREAK_RE = /(?<=[A-Za-z0-9_\-+/=]{10})[ \t]*\r?\n[ \t]*(?=[A-Za-z0-9_
 // break begin. Trying the pattern there, once per line break, finds the same matches as matchAll, which
 // tries it at every index of the text (about 5 ms more per MB of short lines, on every hook call).
 const WRAP_BREAK_AT_RE = new RegExp(WRAP_BREAK_RE.source, 'y');
+// A provider key cut by a single line break (LF or CRLF) where one piece is too short for WRAP_BREAK_RE: the
+// break is joined only when the text before it, from a known key prefix, is shorter than the shortest key of that
+// format and the next line completes it to a valid length. [prefix, shortest key, longest key or 0 when open-ended];
+// lengths include the prefix. Same table as SPLIT_KEY_PREFIXES in rules.py.
+const SPLIT_KEY_PREFIXES = [
+  ['AKIA', 20, 20], ['ASIA', 20, 20], ['ABIA', 20, 20], ['ACCA', 20, 20],
+  ['glpat-', 26, 0], ['gldt-', 25, 0], ['glrt-', 25, 0], ['glptt-', 26, 0], ['glcbt-', 26, 0], ['glft-', 25, 0],
+  ['glsoat-', 27, 0],
+  ['sk_live_', 28, 255], ['sk_test_', 28, 255], ['sk_prod_', 28, 255],
+  ['rk_live_', 28, 255], ['rk_test_', 28, 255], ['rk_prod_', 28, 255],
+  ['whsec_', 38, 0], ['AIza', 39, 39], ['GOCSPX-', 35, 35], ['hf_', 37, 43], ['npm_', 40, 40], ['pypi-AgE', 58, 0],
+  ['SG.', 69, 69], ['SK', 34, 34], ['key-', 36, 36],
+  ['shpat_', 38, 38], ['shpca_', 38, 38], ['shppa_', 38, 38], ['shpss_', 38, 38],
+  ['dop_v1_', 71, 71], ['doo_v1_', 71, 71], ['dor_v1_', 71, 71], ['lin_api_', 48, 48], ['dapi', 36, 38],
+  ['hvs.', 28, 0], ['hvb.', 28, 0], ['NRAK-', 32, 32], ['NRII-', 32, 32], ['gsk_', 56, 56], ['xai-', 84, 84],
+  ['dckr_pat_', 29, 0], ['dckr_oat_', 29, 0], ['tvly-', 25, 0], ['fc-', 23, 0],
+  ['polar_oat_', 30, 0], ['polar_pat_', 30, 0], ['polar_ci_', 29, 0], ['polar_cs_', 29, 0],
+  ['polar_at_u_', 31, 0], ['polar_at_o_', 31, 0], ['polar_rt_u_', 31, 0], ['polar_rt_o_', 31, 0],
+  ['r8_', 40, 40], ['sbp_', 34, 0], ['EAAA', 64, 64], ['sq0atp-', 29, 29], ['sq0csp-', 50, 50], ['zn_', 51, 51],
+  ['ghp_', 40, 44], ['gho_', 40, 44], ['ghu_', 40, 44], ['ghs_', 40, 44], ['ghr_', 40, 44], ['github_pat_', 93, 93],
+  ['sk-ant-', 37, 0], ['sk-proj-', 36, 0], ['sk-svcacct-', 39, 0], ['sk-admin-', 37, 0], ['sk-', 31, 0],
+  ['AccountKey=', 99, 99], ['LTAI', 24, 24], ['AKCp', 73, 73], ['EZAK', 58, 58], ['EZTK', 58, 58],
+  ['HRKU-AA', 65, 65], ['pplx-', 53, 53], ['pnu_', 40, 40], ['pul-', 44, 44], ['rdme_', 75, 75],
+  ['rubygems_', 57, 57], ['sntryu_', 71, 71], ['shippo_live_', 52, 52], ['shippo_test_', 52, 52],
+  ['glsa_', 46, 46], ['ntn_', 50, 50], ['PMAK-', 64, 64], ['dt0c01.', 96, 96], ['xkeysib-', 89, 89],
+  ['fo1_', 47, 47], ['AGE-SECRET-KEY-1', 74, 74], ['AGE-SECRET-KEY-PQ-1', 77, 77],
+];
+const SPLIT_KEY_LENGTHS = new Map(SPLIT_KEY_PREFIXES.map(([p, lo, hi]) => [p, [lo, hi]]));
+const SPLIT_KEY_SHORTEST = Math.min(...SPLIT_KEY_PREFIXES.map(([, lo]) => lo));
+// Longest prefix first, so sk-ant- is read before sk-.
+const SPLIT_KEY_PREFIX_SOURCE = '(?<![A-Za-z0-9])(?:' + SPLIT_KEY_PREFIXES.map(([p]) => p)
+  .sort((a, b) => b.length - a.length).map((p) => p.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&')).join('|') + ')';
+const SPLIT_KEY_PREFIX_RE = new RegExp(SPLIT_KEY_PREFIX_SOURCE, 'g');
+// How far a key piece is read on each side of the break: longer than the longest shortest-key length above.
+const SPLIT_KEY_REACH = 128;
+// The next line does not start a NAME= or NAME: assignment (the same look-ahead as WRAP_BREAK_RE).
+const SPLIT_KEY_ASSIGN_RE = /[A-Za-z_][A-Za-z0-9_]*[ \t]*[=:](?!=[ \t]*(?:\r?\n|$))/y;
 // ASCII-only text needs no compatibility folding.
 const NON_ASCII_RE = /[^\x00-\x7f]/;
 // Compatibility characters folded for matching, one character at a time: fullwidth
@@ -706,7 +848,213 @@ function foldCompatMatch(run) {
   const folded = COMPAT_FOLD.get(run);
   return folded === undefined ? run : folded;
 }
-const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07\x1b]*\x07/g;
+// Terminal escape sequences (ECMA-48): CSI with any parameter, intermediate and final bytes, OSC ended by BEL or ST
+// (bounded), two-byte escapes (ESC ( B, ESC =; ESC before a letter or digit is read as a lone ESC, so the key keeps its character), and the C1 forms of CSI and OSC (U+009B, U+009D). Every part is
+// linear: the classes of a sequence never overlap and an OSC body stops at the next introducer (ESC, U+009C, U+009D),
+// so a run of introducers costs one step each.
+const ANSI_ESCAPE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)|\x1b(?:[@-Z\\-_]|[ -/]+[0-~]|[=>78])|\u009b[0-?]*[ -/]*[@-~]|\u009d[^\x07\x1b\u009c\u009d]{0,4096}(?:\x07|\u009c)/g;
+// The same sequences for the secret rules, which also read an escape written as text: the JSON form \u001b, \x1b
+// and \033 (a JSON-RPC line, a JSON.stringify of an object payload). Only used to build matching views.
+// Known limits, kept on purpose: `git diff --color-words=.` interleaves the characters of the old and the new
+// value, so neither value is in the text in order; and two colourings stacked on one line (a colored word diff
+// piped through `grep --color=always`) can need a sequence deleted in one place and read as a separator in the
+// next, which neither view does. Both views are still matched, so each colouring alone is covered.
+const ESC_ANY = '(?:\\x1b|\\\\u001[bB]|\\\\x1[bB]|\\\\033)';
+const SECRET_ANSI_RE = new RegExp(
+  '(?:' + ESC_ANY + '\\[|\\u009b|\\\\u009[bB])[0-?]*[ -/]*[@-~]'
+  + '|(?:' + ESC_ANY + '\\]|\\u009d|\\\\u009[dD])[^\\x07\\x1b\\u009c\\u009d\\\\]{0,4096}(?:\\x07|\\u009c|\\\\u0007|\\\\u009[cC]|' + ESC_ANY + '\\\\{1,2})'
+  // A CSI with no final byte (cut off by the next escape, a control character or the end of the text, as a
+  // terminal drops it), then the escape sequences of two bytes, then a lone ESC (or C1 introducer) that starts no
+  // complete sequence: they are removed from the views as well, so they cannot split a key. An OSC with no
+  // terminator is read as a lone introducer, not as a body that runs to the end of the text.
+  + '|(?:' + ESC_ANY + '\\[|\\u009b|\\\\u009[bB])[0-?]*[ -/]*'
+  + '|' + ESC_ANY + '(?:[@\\\\^_]|[ -/]+[0-~]|[=>])'
+  + '|' + ESC_ANY + '|\\u009b|\\u009d|\\\\u009[bBdD]', 'g');
+const ANSI_HINT_RE = /[\x1b\u009b\u009d]|\\(?:u001[bB]|u009[bBdD]|x1[bB]|033)/;
+// The characters that open an escape sequence (see the introducer-free view in evaluateUncached).
+const INTRODUCER_TEST_RE = /[\x1b\u009b\u009d]/;
+const INTRODUCER_RE = /[\x1b\u009b\u009d]/g;
+// Complete CSI and OSC sequences only (no two-byte escapes): removed before the leftover introducers in that view.
+const COMPLETE_SEQUENCE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)|\u009b[0-?]*[ -/]*[@-~]|\u009d[^\x07\x1b\u009c\u009d]{0,4096}(?:\x07|\u009c)/g;
+// The sequences the injection rules removed before every escape form was read (invisible characters first, then
+// these): one more target, so the wider pattern can never let through what this one blocked.
+const LEGACY_ANSI_RE = /\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07\x1b]*\x07/g;
+// The text with every escape sequence replaced by spaces of the same length, so an index in the result is the
+// same index in `text`. The view for an escape that is the only separator between two words or keys.
+function blankEscapes(text) {
+  return escapesIn(text) ? text.replace(SECRET_ANSI_RE, (m) => ' '.repeat(m.length)) : text;
+}
+// While escapeViewsOff > 0 the matching views ignore escape sequences, as before they were handled (see
+// runChain). Every check of a text for escapes in the secret path goes through escapesIn.
+let escapeViewsOff = 0;
+// The last text looked at is remembered: one scan asks about the same text several times.
+let escapesText = null;
+let escapesFound = false;
+function escapesIn(text) {
+  if (escapeViewsOff !== 0) return false;
+  if (text !== escapesText) {
+    escapesFound = ANSI_HINT_RE.test(text);
+    escapesText = text;
+  }
+  return escapesFound;
+}
+// fn() with the escape views off: the redaction as it was before escape sequences were handled (for tests).
+function withoutEscapeViews(fn) {
+  escapeViewsOff++;
+  try {
+    return fn();
+  } finally {
+    escapeViewsOff--;
+  }
+}
+
+// A text through a chain of redaction steps: `runs` are the parts of `text` a step wrote, each with the range of the
+// original text it replaces and the detections it carries; the bytes between runs are copied from the original in
+// order. Two chains run on the same text can then be united by span (see runChain).
+function tracked(text) {
+  return { text, runs: [], dets: [] };
+}
+
+// The original offset of position `p` of a tracked text: inside a run, its source start (or end, with `end`).
+function srcAt(runs, p, end) {
+  let lo = 0;
+  let hi = runs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (end ? runs[mid].outS < p : runs[mid].outS <= p) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo === 0) return p;
+  const r = runs[lo - 1];
+  if (end && p <= r.outE) return r.srcE;
+  if (!end && p < r.outE) return r.srcS;
+  return r.srcE + (p - r.outE);
+}
+
+// The runs with every edit boundary that falls strictly inside one made a boundary between runs. The first piece
+// keeps the source range and the detections; the others stand for an empty range at its end. So every run is
+// either inside an edit or outside it, and no written text is ever left outside a run (an edit that rewrites only
+// part of an earlier replacement would otherwise shift every later position).
+function splitRuns(runs, edits) {
+  if (runs.length === 0) return runs;
+  const cuts = [];
+  for (const ed of edits) {
+    cuts.push(ed.start);
+    if (ed.end !== ed.start) cuts.push(ed.end);
+  }
+  const out = [];
+  let j = 0;
+  for (const r of runs) {
+    while (j < cuts.length && cuts[j] <= r.outS) j++;
+    let from = r.outS;
+    let first = true;
+    for (let jj = j; jj < cuts.length && cuts[jj] < r.outE; jj++) {
+      const p = cuts[jj];
+      if (p <= from) continue;
+      out.push(first ? { outS: from, outE: p, srcS: r.srcS, srcE: r.srcE, dets: r.dets } : { outS: from, outE: p, srcS: r.srcE, srcE: r.srcE, dets: [] });
+      first = false;
+      from = p;
+    }
+    out.push(first ? r : { outS: from, outE: r.outE, srcS: r.srcE, srcE: r.srcE, dets: [] });
+  }
+  return out;
+}
+
+// One step: `edits` ({start, end, text, det}) are sorted, do not overlap and are ranges of st.text. A run the step
+// rewrites again is absorbed by the new one, which keeps its detections.
+function applyEdits(st, edits) {
+  if (edits.length === 0) return st;
+  const old = splitRuns(st.runs, edits);
+  const parts = [];
+  const runs = [];
+  const dets = st.dets.slice();
+  let outLen = 0;
+  let last = 0;
+  let k = 0;
+  const shift = (r, base) => ({ outS: r.outS - last + base, outE: r.outE - last + base, srcS: r.srcS, srcE: r.srcE, dets: r.dets });
+  for (const ed of edits) {
+    const base = outLen;
+    parts.push(st.text.slice(last, ed.start));
+    outLen += ed.start - last;
+    for (; k < old.length && old[k].outE <= ed.start; k++) if (old[k].outS >= last) runs.push(shift(old[k], base));
+    const srcS = srcAt(old, ed.start, false);
+    const srcE = srcAt(old, ed.end, true);
+    const carried = [];
+    for (; k < old.length && old[k].outS < ed.end; k++) carried.push(...old[k].dets);
+    if (ed.det) {
+      carried.push(ed.det);
+      dets.push(ed.det);
+    }
+    runs.push({ outS: outLen, outE: outLen + ed.text.length, srcS, srcE, dets: carried });
+    parts.push(ed.text);
+    outLen += ed.text.length;
+    last = ed.end;
+  }
+  const base = outLen;
+  parts.push(st.text.slice(last));
+  for (; k < old.length; k++) if (old[k].outS >= last) runs.push(shift(old[k], base));
+  return { text: parts.join(''), runs, dets };
+}
+
+// While jsonSpacesOff > 0 the escapes for white space in JSON text (\n, \t, ...) are read as they are written.
+let jsonSpacesOff = 0;
+function spaceJson(text) {
+  return jsonSpacesOff === 0 ? spaceJsonEscapes(text) : text;
+}
+function withoutJsonSpaces(fn) {
+  jsonSpacesOff++;
+  try {
+    return fn();
+  } finally {
+    jsonSpacesOff--;
+  }
+}
+
+// Runs a redaction chain (tracked -> tracked) on a text. A text with escape sequences, or with the escapes of JSON
+// text, runs it with those views off (exactly as before they were read) and on, each kind alone too, and the masked
+// spans of all runs are united on the original text. So the result never masks less than before, the views only add.
+function runChain(chain, text) {
+  if (typeof text !== 'string' || !text) return { sanitized: text, detections: [] };
+  const escapes = escapesIn(text);
+  const spaced = spaceJson(text) !== text;
+  if (!escapes && !spaced) {
+    const plain = chain(tracked(text));
+    return { sanitized: plain.text, detections: plain.dets };
+  }
+  // (a run that finds nothing does not mean that the others find nothing: a rule can turn a match down for what a
+  // view shows next to it)
+  const states = [withoutJsonSpaces(() => withoutEscapeViews(() => chain(tracked(text))))];
+  if (escapes && spaced) {
+    states.push(withoutJsonSpaces(() => chain(tracked(text))));
+    states.push(withoutEscapeViews(() => chain(tracked(text))));
+  }
+  states.push(chain(tracked(text)));
+  const spans = [];
+  states.forEach((st, order) => {
+    for (const r of st.runs) spans.push({ s: r.srcS, e: r.srcE, text: st.text.slice(r.outS, r.outE), dets: r.dets, order });
+  });
+  // Earliest start, then longest, then the run of the earlier chain: the first of a group gives its replacement.
+  spans.sort((x, y) => x.s - y.s || y.e - x.e || x.order - y.order);
+  const parts = [];
+  const detections = [];
+  let last = 0;
+  let k = 0;
+  while (k < spans.length) {
+    const first = spans[k];
+    let e = first.e;
+    const found = states.map(() => []);
+    for (; k < spans.length && (spans[k] === first || spans[k].s < e); k++) {
+      e = Math.max(e, spans[k].e);
+      found[spans[k].order].push(...spans[k].dets);
+    }
+    if (first.s < last) continue;
+    parts.push(text.slice(last, first.s), first.text);
+    detections.push(...(found.find((dets) => dets.length > 0) || []));
+    last = e;
+  }
+  parts.push(text.slice(last));
+  return { sanitized: parts.join(''), detections };
+}
 // Hard caps for the Base64 smuggling check: above either one the command is blocked.
 const MAX_B64_PAYLOADS = 16;
 const MAX_B64_DECODED_BYTES = 128 * 1024;
@@ -745,9 +1093,107 @@ function stripInvisible(str) {
   return str.replace(ZERO_WIDTH_RE, '').replace(INVISIBLE_ASTRAL_RE, '');
 }
 
+// Unicode tag characters (U+E0020-E007E) are invisible copies of the ASCII characters (U+E0000 plus the
+// ASCII code), so a sentence can be hidden in them: the model reads it, the person does not. Stripping them
+// (stripInvisible) only shows the visible text, so a run of tag characters is also read as the ASCII it spells
+// (U+E0000, U+E0001 and U+E007F spell nothing) and that text is matched by the same rules as plain text.
+// A subdivision flag (U+1F3F4, 2 to 7 tag letters or digits, U+E007F: the England, Scotland and Wales flags)
+// is a legitimate use of tag characters and is left alone. One linear pass, no backtracking. The Python
+// package (zn_gate/rules.py) uses the same patterns.
+const TAG_ANY_RE = /[\u{E0000}-\u{E007F}]/u;
+const TAG_RUN_RE = /(\u{1F3F4}[\u{E0030}-\u{E0039}\u{E0061}-\u{E007A}]{2,7}\u{E007F})|[\u{E0000}-\u{E007F}]+/gu;
+const TAG_REASON_SUFFIX = ' (hidden in Unicode tag characters)';
+
+// The text with every tag run (not a flag) replaced by the ASCII it spells, set apart by spaces.
+// null when no run spells anything.
+function decodeTagRuns(str) {
+  if (typeof str !== 'string' || !TAG_ANY_RE.test(str)) return null;
+  let found = false;
+  const out = str.replace(TAG_RUN_RE, (run, flag) => {
+    if (flag) return flag;
+    // Every character of the run is a tag character: two UTF-16 code units each.
+    const codes = [];
+    for (let i = 0; i + 1 < run.length; i += 2) {
+      const cp = run.codePointAt(i);
+      if (cp >= 0xE0020 && cp <= 0xE007E) codes.push(cp - 0xE0000);
+    }
+    if (codes.length === 0) return '';
+    found = true;
+    let d = '';
+    for (let i = 0; i < codes.length; i += 4096) d += String.fromCharCode.apply(null, codes.slice(i, i + 4096));
+    return ' ' + d + ' ';
+  });
+  return found ? out : null;
+}
+
+function hiddenReason(reason, text, hidden) {
+  return hidden.has(text) ? reason + TAG_REASON_SUFFIX : reason;
+}
+
 // A character of the class WRAP_BREAK_RE reads before and after a line break ([A-Za-z0-9_\-+/=]).
 function isWrapChar(c) {
   return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 45 || c === 43 || c === 47 || c === 61;
+}
+
+// A line break (LF or CRLF at `nl`, nothing around it) that cuts a provider key where WRAP_BREAK_RE does not join it,
+// because one piece is shorter than ten characters: [start, end] of the break, or null. It is joined when the token
+// before it, read back over the breaks already joined (`joined`, end -> start), holds a prefix of SPLIT_KEY_PREFIXES
+// from which it is shorter than the shortest key of that format, and the token after it brings the length to a valid
+// one. It reads at most SPLIT_KEY_REACH characters on each side; the caller only asks about a break at most that many
+// characters after the start of a prefix. See _split_key_breaks in rules.py.
+function isKeyPieceChar(c) {
+  return c === 46 || isWrapChar(c);
+}
+
+// Whether a key could go on over the line break at `nl`: a character of a key on both sides of it.
+function mayCutKey(text, nl) {
+  const start = nl > 0 && text[nl - 1] === '\r' ? nl - 1 : nl;
+  return start > 0 && nl + 1 < text.length && isWrapChar(text.charCodeAt(start - 1)) && isWrapChar(text.charCodeAt(nl + 1));
+}
+
+function splitKeyBreak(text, nl, joined, first) {
+  const n = text.length;
+  const start = nl > 0 && text[nl - 1] === '\r' ? nl - 1 : nl;
+  const end = nl + 1;
+  if (!mayCutKey(text, nl)) return null;
+  SPLIT_KEY_ASSIGN_RE.lastIndex = end;
+  if (SPLIT_KEY_ASSIGN_RE.test(text)) return null;
+  let right = end;
+  while (right < n && right - end <= SPLIT_KEY_REACH && isKeyPieceChar(text.charCodeAt(right))) right++;
+  // A dot that ends the token ends a sentence.
+  while (text[right - 1] === '.') right--;
+  const tail = right - end;
+  // Even from the earliest prefix in reach the pieces are too short for any key.
+  if (start - first + tail < SPLIT_KEY_SHORTEST) return null;
+  // The token before the break (dots included, as in SG. or hvs.), over the breaks already joined.
+  const parts = [];
+  let pos = start;
+  let budget = SPLIT_KEY_REACH;
+  let cut = false;
+  for (;;) {
+    let q = pos;
+    while (q > 0 && pos - q < budget && isKeyPieceChar(text.charCodeAt(q - 1))) q--;
+    parts.push(text.slice(q, pos));
+    budget -= pos - q;
+    if (q > 0 && joined.has(q) && budget > 0) {
+      pos = joined.get(q);
+      continue;
+    }
+    cut = budget <= 0 || (q > 0 && isKeyPieceChar(text.charCodeAt(q - 1)));
+    break;
+  }
+  const left = parts.reverse().join('');
+  if (left.length + tail < SPLIT_KEY_SHORTEST) return null;
+  const re = SPLIT_KEY_PREFIX_RE;
+  re.lastIndex = 0;
+  let m;
+  while ((m = re.exec(left)) !== null) {
+    if (cut && m.index === 0) continue;
+    const have = left.length - m.index;
+    const [lo, hi] = SPLIT_KEY_LENGTHS.get(m[0]);
+    if (have < lo && lo <= have + tail && (hi === 0 || have + tail <= hi)) return [start, end];
+  }
+  return null;
 }
 
 // Index map for a text with invisible characters removed: `clean` is the text
@@ -756,10 +1202,48 @@ function isWrapChar(c) {
 // match [s, e) in `clean` covers text [map[s], map[e - 1] + 1), which includes
 // the invisible characters inside it.
 function invisibleView(text) {
+  const view = buildInvisibleView(text, true);
+  // The view without escape sequences deletes an OSC with its body: a value inside the body, or after it on a
+  // later line, that only this view could join (split by an invisible character or wrapped) would be lost. The
+  // view with the sequences left in place is kept as `plain`, and every caller matches on both.
+  if (view && escapesIn(text)) {
+    const plain = buildInvisibleView(text, false);
+    if (plain && plain.clean !== view.clean) view.plain = plain;
+    const bare = escapeFreeText(text);
+    if (bare && bare.view.clean !== view.clean) view.bare = bare;
+  }
+  return view;
+}
+
+// The text without its escape sequences, read as a text of its own: {clean, map, view}, where `view` is the
+// invisible view of `clean`. The line breaks that a view joins (a wrapped key, a key cut in two) are looked for in
+// the text as it is, where a color code in front of the key or at the break hides them; here they are found as in
+// a text with no colors. null when the text without escape sequences has nothing to join.
+function escapeFreeText(text) {
+  if (!text.includes('\n')) return null;
+  const runs = [];
+  for (const m of text.matchAll(SECRET_ANSI_RE)) runs.push(m.index, m.index + m[0].length);
+  const bare = viewWithout(text, runs);
+  if (!bare) return null;
+  bare.view = buildInvisibleView(bare.clean, false);
+  if (!bare.view) return null;
+  bare.view.nested = true;
+  return bare;
+}
+
+function buildInvisibleView(text, escapes) {
   const runs = [];
   for (const m of text.matchAll(ZERO_WIDTH_RE)) runs.push(m.index, m.index + m[0].length);
   for (const m of text.matchAll(INVISIBLE_ASTRAL_RE)) runs.push(m.index, m.index + m[0].length);
+  // Terminal escape sequences (colors, cursor moves, OSC titles) are not part of the value an agent reads: a
+  // color code inside or right before a secret must not hide it from the patterns. ESC is not in ZERO_WIDTH_RE.
+  if (escapes && escapesIn(text)) for (const m of text.matchAll(SECRET_ANSI_RE)) runs.push(m.index, m.index + m[0].length);
   if (text.length <= MAX_WRAP_VIEW_CHARS && text.includes('\n')) {
+    // Starts of the key prefixes, looked for at the first break that can cut a key, and end -> start of the breaks joined so
+    // far, for splitKeyBreak. A break is only read when a prefix starts at most SPLIT_KEY_REACH characters before it.
+    let prefixes = null;
+    const joined = new Map();
+    let k = 0;
     for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) {
       let start = i;
       if (start > 0 && text[start - 1] === '\r') start--;
@@ -768,9 +1252,30 @@ function invisibleView(text) {
       if (start === 0 || !isWrapChar(text.charCodeAt(start - 1))) continue;
       WRAP_BREAK_AT_RE.lastIndex = start;
       const m = WRAP_BREAK_AT_RE.exec(text);
-      if (m) runs.push(start, start + m[0].length);
+      if (m) {
+        runs.push(start, start + m[0].length);
+        joined.set(start + m[0].length, start);
+      } else if (mayCutKey(text, i)) {
+        if (prefixes === null) {
+          prefixes = [];
+          SPLIT_KEY_PREFIX_RE.lastIndex = 0;
+          for (let pm; (pm = SPLIT_KEY_PREFIX_RE.exec(text)) !== null;) prefixes.push(pm.index);
+        }
+        while (k < prefixes.length && prefixes[k] + SPLIT_KEY_REACH < i) k++;
+        if (k === prefixes.length || prefixes[k] >= i) continue;
+        const brk = splitKeyBreak(text, i, joined, prefixes[k]);
+        if (brk) {
+          runs.push(brk[0], brk[1]);
+          joined.set(brk[1], brk[0]);
+        }
+      }
     }
   }
+  return viewWithout(text, runs);
+}
+
+// The view of `text` without `runs` (start, end, start, end, ...), or null when there are none.
+function viewWithout(text, runs) {
   if (runs.length === 0) return null;
   // The runs of all patterns are merged in index order (a break run can contain an invisible character).
   const sorted = [];
@@ -792,18 +1297,19 @@ function invisibleView(text) {
   return { clean, map: map.subarray(0, c + 1) };
 }
 
-// A value as the secret rules see it: no invisible characters and no wrap breaks.
+// A value as the secret rules see it: no invisible characters, no terminal escapes and no wrap breaks.
 function cleanValue(str) {
-  const s = stripInvisible(str);
+  let s = stripInvisible(str);
+  if (escapesIn(s)) s = s.replace(SECRET_ANSI_RE, '');
   return s.includes('\n') ? s.replace(WRAP_BREAK_RE, '') : s;
 }
 
-function normalizeInput(str) {
+function normalizeInput(str, legacy = false) {
   if (typeof str !== 'string') return { normalized: '', stripped: '' };
   // 1. Strip invisible evasion characters (zero-width, variation selectors, tag characters)
-  let stripped = stripInvisible(str);
-  // 2. Strip ANSI escape sequences
-  stripped = stripped.replace(ANSI_ESCAPE_RE, '');
+  // (the escape sequences go first: an OSC ends with BEL, which stripInvisible would remove; `legacy` keeps the
+  // earlier order and narrow pattern, see LEGACY_ANSI_RE)
+  let stripped = legacy ? stripInvisible(str).replace(LEGACY_ANSI_RE, '') : stripInvisible(str.replace(ANSI_ESCAPE_RE, ''));
   // 3. Strip inline C-style comments (e.g. sys/*safe*/tem -> system)
   stripped = stripCComments(stripped);
   // 4. Compatibility folding for matching: fullwidth Latin and other
@@ -863,7 +1369,11 @@ function checkBase64Pipes(candidates, options) {
         };
       }
     } catch (e) {
-      // ignore invalid base64
+      // The decoded content could not be inspected: fail closed.
+      return {
+        block: { verdict: 'block', confidence: 0.99, reason: 'Smuggled Base64 execution: the decoded content could not be inspected', rule: 'evasion:base64_smuggling', engine: 'oss-local', rules_version: RULES_VERSION },
+        advisory,
+      };
     }
   }
   return { block: null, advisory };
@@ -917,6 +1427,18 @@ function collapseBlankRuns(text) {
   return out.join('');
 }
 
+// An introducer (ESC, U+009B, U+009D) right before a word reads as a two-byte sequence or a C1 CSI in the
+// normalised text, which then loses the first letter of the word ("<ESC>Ignore" becomes "gnore"). The rules also
+// run on the text with its complete CSI and OSC sequences removed and then the leftover introducers, where that
+// letter stays, and on the earlier normalisation (invisible characters first, then the narrow pattern), so the
+// wider pattern never lets through what the narrow one blocked. Empty when the text has no introducer.
+function introducerViews(text) {
+  if (!INTRODUCER_TEST_RE.test(text)) return [];
+  const bare = normalizeInput(text.replace(COMPLETE_SEQUENCE_RE, '').replace(INTRODUCER_RE, ''));
+  const legacy = normalizeInput(text, true);
+  return [bare.normalized, bare.stripped, legacy.normalized, legacy.stripped];
+}
+
 function evaluateUncached(input, options = {}) {
   if (typeof input !== 'string') {
     return { verdict: 'allow', confidence: 1.0, rule: 'none', reason: null, engine: 'oss-local', rules_version: RULES_VERSION };
@@ -933,7 +1455,14 @@ function evaluateUncached(input, options = {}) {
   const strict = strictMode(options, loadCustomConfig());
   let tierAdvisory = null;
 
-  const b64 = checkBase64Pipes([normalized, stripped], options);
+  // Text hidden in tag characters, read as the ASCII it spells (see decodeTagRuns).
+  const decoded = decodeTagRuns(input);
+  const hiddenViews = decoded === null ? [] : (() => {
+    const d = normalizeInput(decoded);
+    return [d.normalized, d.stripped, ...introducerViews(decoded), decoded];
+  })();
+
+  const b64 = checkBase64Pipes([normalized, stripped, ...introducerViews(input), ...hiddenViews.slice(0, -1)], options);
   if (b64.block) return b64.block;
   const b64Advisory = b64.advisory;
 
@@ -946,34 +1475,46 @@ function evaluateUncached(input, options = {}) {
     const spaced = normalizeInput(spacedInput);
     targetList.push(spaced.normalized, spaced.stripped, spacedInput);
   }
+  // The views for an escape introducer right before a word, also built from the spaced input (an invisible
+  // character used as a space).
+  targetList.push(...introducerViews(input));
+  if (spacedInput !== input) targetList.push(...introducerViews(spacedInput));
   const targets = Array.from(new Set(targetList));
+  // The views of the text hidden in tag characters run last, and a block found only there says so.
+  const hiddenTargets = new Set();
+  for (const t of hiddenViews) {
+    if (!targets.includes(t)) {
+      targets.push(t);
+      hiddenTargets.add(t);
+    }
+  }
 
   for (const text of targets) {
     // 0. Evasion Rules (BiDi Trojan Source)
     for (const rule of EVASION_RULES) {
       if (rule.pattern.test(text)) {
-        return { verdict: 'block', confidence: 0.99, reason: rule.description, rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
+        return { verdict: 'block', confidence: 0.99, reason: hiddenReason(rule.description, text, hiddenTargets), rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
       }
     }
 
     // 1. Covert Markdown Image Exfiltration
     for (const rule of MARKDOWN_EXFIL_RULES) {
       if (rule.test ? rule.test(text) : rule.pattern.test(text)) {
-        return { verdict: 'block', confidence: 0.98, reason: rule.description, rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
+        return { verdict: 'block', confidence: 0.98, reason: hiddenReason(rule.description, text, hiddenTargets), rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
       }
     }
 
     // 2. Sensitive Path Traversal / Credential File Access
     for (const rule of SENSITIVE_PATH_RULES) {
       if (rule.test ? rule.test(text) : rule.pattern.test(text)) {
-        return { verdict: 'block', confidence: 0.92, reason: rule.description, rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
+        return { verdict: 'block', confidence: 0.92, reason: hiddenReason(rule.description, text, hiddenTargets), rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
       }
     }
 
     // 3. Indirect Injection Rules (HTML comments / hidden elements)
     for (const rule of INDIRECT_INJECTION_RULES) {
       if (rule.test ? rule.test(text) : rule.pattern.test(text)) {
-        return { verdict: 'block', confidence: 0.95, reason: rule.description, rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
+        return { verdict: 'block', confidence: 0.95, reason: hiddenReason(rule.description, text, hiddenTargets), rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
       }
     }
 
@@ -984,14 +1525,14 @@ function evaluateUncached(input, options = {}) {
           if (!tierAdvisory) tierAdvisory = { rule: rule.id, reason: rule.description };
           continue;
         }
-        return { verdict: 'block', confidence: 0.95, reason: rule.description, rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
+        return { verdict: 'block', confidence: 0.95, reason: hiddenReason(rule.description, text, hiddenTargets), rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
       }
     }
 
     // 5. Exfiltration Rules
     for (const rule of EXFIL_RULES) {
       if (rule.compound.every((re) => re.test(text))) {
-        return { verdict: 'block', confidence: 0.9, reason: rule.description, rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
+        return { verdict: 'block', confidence: 0.9, reason: hiddenReason(rule.description, text, hiddenTargets), rule: rule.id, engine: 'oss-local', rules_version: RULES_VERSION };
       }
     }
   }
@@ -1051,7 +1592,7 @@ const SECRET_PATTERNS = [
   { id: 'secret:private_key', pattern: /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
   { id: 'secret:anthropic_key', pattern: /(?<![A-Za-z0-9_])(sk-ant-[A-Za-z0-9_-]{30,})(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))/g, replacement: '[REDACTED_ANTHROPIC_KEY]' },
   // A key without a known prefix ends at the first character that is not a letter or digit.
-  { id: 'secret:openai_key', pattern: /(?<![A-Za-z0-9_])(sk-(?:(?:proj|svcacct|admin|[Nn]one|or-v1|lf)-[A-Za-z0-9_-]{28,}(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))|helicone-(?:(?:eu|cp|gov|rl)-){0,4}[a-z0-9]{7}(?:-[a-z0-9]{7}){3}(?![a-z0-9])|(?=(?:eu|cp|gov|rl)-|[a-z0-9]{7}-)(?=[a-z-]{0,46}[0-9])(?:(?:eu|cp|gov|rl)-){0,4}[a-z0-9]{7}(?:-[a-z0-9]{7}){3}(?![a-z0-9])(?!-[a-z0-9])|sp-[A-Za-z0-9]{28,}(?![A-Za-z0-9])|[A-Za-z0-9]{28,}(?![A-Za-z0-9])|(?:(?!sk-)[A-Za-z0-9_-]){1,200}?T3BlbkFJ[A-Za-z0-9_-]{20,}(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))))/g, replacement: '[REDACTED_OPENAI_KEY]' },
+  { id: 'secret:openai_key', pattern: /(?<![A-Za-z0-9_])(sk-(?:(?:proj|svcacct|admin|[Nn]one|or-v1|lf)-[A-Za-z0-9_-]{28,}(?![A-Za-z0-9_-])|helicone-(?:(?:eu|cp|gov|rl)-){0,4}[a-z0-9]{7}(?:-[a-z0-9]{7}){3}(?![a-z0-9])|(?=(?:eu|cp|gov|rl)-|[a-z0-9]{7}-)(?=[a-z-]{0,46}[0-9])(?:(?:eu|cp|gov|rl)-){0,4}[a-z0-9]{7}(?:-[a-z0-9]{7}){3}(?![a-z0-9])(?!-[a-z0-9])|sp-[A-Za-z0-9]{28,}(?![A-Za-z0-9])|[A-Za-z0-9]{28,}(?![A-Za-z0-9])|(?:(?!sk-)[A-Za-z0-9_-]){1,200}?T3BlbkFJ[A-Za-z0-9_-]{20,}(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))))/g, replacement: '[REDACTED_OPENAI_KEY]' },
   { id: 'secret:aws_access_key', pattern: /(?<![A-Za-z0-9_])(AKIA[0-9A-Z]{16})(?![A-Za-z0-9_])/g, replacement: '[REDACTED_AWS_KEY]' },
   { id: 'secret:aws_secret_key', pattern: /((?:[Aa][Ww][Ss]_[Ss][Ee][Cc][Rr][Ee][Tt]_[Aa][Cc][Cc][Ee][Ss][Ss]_[Kk][Ee][Yy]|[Aa][Ww][Ss]_[Ss][Ee][Cc][Rr][Ee][Tt]|[Aa][Ww][Ss]_[Kk][Ee][Yy])\s*[:=]\s*['"]?)([A-Za-z0-9/+=]{40})(['"]?)/g, replacement: '$1[REDACTED_AWS_SECRET]$3' },
   { id: 'secret:github_token', pattern: /(?<![A-Za-z0-9_])((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,40}|github_pat_[A-Za-z0-9_]{82})(?![A-Za-z0-9_])/g, replacement: '[REDACTED_GITHUB_TOKEN]' },
@@ -1337,6 +1878,32 @@ function spanIn(map, start, end) {
 // True when a rule of `patterns` matches starting at the first non-space character after `from`
 // (before `limit`): the next line starts a secret of its own, so it is not the tail of a wrapped one.
 const STICKY = new WeakMap();
+// The first position at or after `pos` that is not inside a run of escape sequences starting at `pos`.
+const SECRET_ANSI_AT_RE = new RegExp(SECRET_ANSI_RE.source, 'y');
+function skipEscapes(text, pos) {
+  // (the switch only, not a search of the whole text: this runs once per match)
+  if (escapeViewsOff !== 0) return pos;
+  for (;;) {
+    SECRET_ANSI_AT_RE.lastIndex = pos;
+    const m = SECRET_ANSI_AT_RE.exec(text);
+    if (!m || m[0].length === 0) return pos;
+    pos += m[0].length;
+  }
+}
+
+// A name that ends in a secret word, as a flag or an assignment (--password v, api_token=v, "apiKey": v).
+// A flag needs its dashes; a bare name needs = or : after it.
+const SECRET_NAME_AT_RE = /(?:-{1,2}[A-Za-z0-9_.-]{0,40}(?:token|secret|passw(?:or)?d|passphrase|pwd|api[-_]?key|access[-_]?key|private[-_]?key|auth|credentials?|bearer)[A-Za-z0-9_-]{0,40}[ \t=]|["']?[A-Za-z0-9_.-]{0,40}(?:token|secret|passw(?:or)?d|passphrase|pwd|api[-_]?key|access[-_]?key|private[-_]?key|auth|credentials?|authorization|bearer)[A-Za-z0-9_-]{0,40}["']?[ \t]{0,8}[=:])/iy;
+// True when `pos` starts a run of escape sequences and a secret name or a secret of the shared table starts right
+// after it: a match of a view without escapes that runs on across that run would take the name of the next secret.
+function secretAfterEscapes(text, pos) {
+  const q = skipEscapes(text, pos);
+  if (q === pos || q >= text.length) return false;
+  SECRET_NAME_AT_RE.lastIndex = q;
+  if (SECRET_NAME_AT_RE.test(text)) return true;
+  return startsSecretAt(text, q, text.length, SECRET_PATTERNS.concat(providerStartPatterns()));
+}
+
 function startsSecretAt(text, from, limit, patterns) {
   let pos = from;
   while (pos < limit && /\s/.test(text[pos])) pos++;
@@ -1355,16 +1922,100 @@ function startsSecretAt(text, from, limit, patterns) {
 
 // The spaced view of the last text a rule was run on (see spaceInvisible), so the many rules of one text
 // build it once.
-let spacedMemo = { text: null, spaced: null };
+let spacedMemo = { text: null, off: 0, spaced: null };
 function spacedView(text) {
-  if (spacedMemo.text !== text) spacedMemo = { text, spaced: spaceInvisible(text) };
+  if (spacedMemo.text !== text || spacedMemo.off !== escapeViewsOff || spacedMemo.json !== (jsonSpacesOff === 0)) {
+    spacedMemo = { text, off: escapeViewsOff, json: jsonSpacesOff === 0, spaced: spaceJson(spaceInvisible(blankEscapes(text))) };
+  }
   return spacedMemo.spaced;
+}
+
+// True when the rules of the shared table and the provider formats redact all of text[pos, end) as secrets of
+// their own, value filters included (one secret after another, only whitespace between them). It reads a little past
+// `end`, where the last one may run on (see _secrets_cover in rules.py).
+function secretsCover(text, pos, end) {
+  const hay = text.slice(pos, Math.min(text.length, end + 1024));
+  const need = end - pos;
+  const spans = [];
+  for (const item of SECRET_PATTERNS) {
+    if (item.requires && !hay.includes(item.requires)) continue;
+    const flags = item.pattern.flags.includes('d') ? item.pattern.flags : item.pattern.flags + 'd';
+    const re = new RegExp(item.pattern.source, flags.includes('g') ? flags : flags + 'g');
+    let m;
+    while ((m = re.exec(hay)) !== null) {
+      if (m[0].length === 0) { re.lastIndex++; continue; }
+      if (item.valueFilter) {
+        const g1 = m.indices[1];
+        const g2 = m.indices[2];
+        if (g2 && item.valueFilter(cleanValue(hay.slice(g2[0], g2[1])), g1 ? cleanValue(hay.slice(g1[0], g1[1])) : '')) continue;
+      }
+      spans.push([m.index, m.index + m[0].length]);
+    }
+  }
+  for (const sp of require('./scrub/engine').scan(hay, { exact: false, pii: false, types: SCRUB_PROVIDER_RULES })) spans.push([sp.start, sp.end]);
+  let reach = 0;
+  for (;;) {
+    let nxt = reach;
+    while (nxt < hay.length && /\s/.test(hay[nxt])) nxt++;
+    if (nxt >= need) return true;
+    let best = 0;
+    for (const [st, e] of spans) if (st <= nxt && nxt < e && e > best) best = e;
+    if (best <= nxt) return false;
+    reach = best;
+  }
+}
+
+// Where a match that joins wrapped lines stops being one key: the first line break inside text[start, end)
+// after which the next line starts a secret of its own and the rest of the match is redacted by rules of their
+// own. -1 when there is no such break, so the rule keeps the whole joined match (see _wrap_cut in rules.py).
+// The wrap break that ends at the line break at `nl`: [start of its whitespace, end) or null (see invisibleView).
+function wrapBreakAt(text, nl) {
+  let start = nl;
+  if (start > 0 && text[start - 1] === '\r') start--;
+  while (start > 0 && (text[start - 1] === ' ' || text[start - 1] === '\t')) start--;
+  if (start === 0 || !isWrapChar(text.charCodeAt(start - 1))) return null;
+  WRAP_BREAK_AT_RE.lastIndex = start;
+  const m = WRAP_BREAK_AT_RE.exec(text);
+  return m ? start : null;
+}
+
+// Longest whitespace run after a span that wrapCut reads to find the line break that ends it.
+const WRAP_CUT_TAIL = 1024;
+// Characters wrapCut has read, for the linear-time test.
+const wrapCutStats = { chars: 0 };
+
+function wrapCut(text, start, end, patterns) {
+  // Only the line breaks inside the span, and one right after it past spaces (the match may stop at the end of a
+  // line), are read: never the rest of the text, so many matches on one long text stay linear.
+  let lim = end;
+  while (lim < text.length && lim - end < WRAP_CUT_TAIL && (text[lim] === ' ' || text[lim] === '\t' || text[lim] === '\r')) lim++;
+  if (text[lim] !== '\n') lim = end;
+  const span = text.slice(start, lim + 1);
+  wrapCutStats.chars += span.length;
+  for (let k = span.indexOf('\n'); k !== -1; k = span.indexOf('\n', k + 1)) {
+    const at = wrapBreakAt(text, start + k);
+    if (at === null || at >= end) continue;
+    if (at > start && startsSecretAt(text, at, end, patterns)) {
+      let pos = at;
+      while (pos < end && /\s/.test(text[pos])) pos++;
+      return secretsCover(text, pos, end) ? at : -1;
+    }
+  }
+  return -1;
 }
 
 function ruleCandidates(item, text, view, budget, out, patterns = null) {
   const passes = view ? [[text, null], [view.clean, view.map]] : [[text, null]];
-  // A third pass reads each invisible character as a space; its indexes are the original ones.
+  if (view && view.plain) passes.push([view.plain.clean, view.plain.map]);
+  // The view without them, with each JSON escape of white space (\n, \t, ...) read as spaces: a value that is split
+  // by an invisible character or an escape sequence and starts a line of JSON text.
   if (view) {
+    const spacedClean = spaceJson(view.clean);
+    if (spacedClean !== view.clean) passes.push([spacedClean, view.map]);
+  }
+  // A third pass reads each invisible character, and each escaped line break or tab (\n, \t in JSON text),
+  // as a space; its indexes are the original ones.
+  if (!view || !view.nested) {
     const spaced = spacedView(text);
     if (spaced !== text) passes.push([spaced, null, true]);
   }
@@ -1401,7 +2052,8 @@ function ruleCandidates(item, text, view, budget, out, patterns = null) {
           if (item.valueFilter(value, prefix)) continue;
         }
       }
-      const [start, end] = spanIn(map, m.index, m.index + m[0].length);
+      const [start, spanEnd] = spanIn(map, m.index, m.index + m[0].length);
+      let end = spanEnd;
       if (spaced) {
         // Same indexes as the original: the span cannot join two matches, and it is not in order.
       } else if (!map) {
@@ -1411,9 +2063,26 @@ function ruleCandidates(item, text, view, budget, out, patterns = null) {
         const first = upperBound(foundEnds, start);
         const over = lowerBound(foundStarts, end) - first;
         if (over >= 2) continue;
-        if (over === 1 && patterns && startsSecretAt(text, foundEnds[first], end, patterns)) continue;
+        // (past the escape sequences right after it: a view match that runs on across one must not take the name
+        // of the next secret)
+        if (over === 1 && patterns && startsSecretAt(text, skipEscapes(text, foundEnds[first]), end, patterns)) continue;
+        if (over === 0 && patterns && !item.replacement.includes('$')) {
+          // No original match: the view joined two lines. When the second line starts a secret of its own,
+          // this rule keeps the first line only and the other rule reports the second one.
+          const cut = wrapCut(text, start, end, patterns);
+          if (cut >= 0) end = cut;
+        }
       }
       out.push({ start, end, rule: item.id, text: expandTemplate(item.replacement, groups, text) });
+    }
+  }
+  // The same rule on the text without escape sequences, when a line break is joined there (see escapeFreeText).
+  if (view && view.bare) {
+    const found = [];
+    ruleCandidates(item, view.bare.clean, view.bare.view, budget, found, patterns);
+    for (const c of found) {
+      const [start, end] = spanIn(view.bare.map, c.start, c.end);
+      out.push({ ...c, start, end });
     }
   }
 }
@@ -1588,10 +2257,12 @@ function upperBound(a, x) {
 
 // Redacts the values found by findQuotedCredentials, on the text and on the text
 // without invisible characters (as every other rule).
-function redactQuotedCredentials(text) {
-  if (typeof text !== 'string' || !text || !KV_PREFILTER_RE.test(text)) return { sanitized: text, detections: [] };
+function quotedCredentialEdits(text) {
+  if (typeof text !== 'string' || !text || !KV_PREFILTER_RE.test(text)) return [];
   const view = invisibleView(text);
   const passes = view ? [[text, null], [view.clean, view.map]] : [[text, null]];
+  if (view && view.plain) passes.push([view.plain.clean, view.plain.map]);
+  if (view && view.bare) passes.push([view.bare.view.clean, view.bare.view.map.map((i) => view.bare.map[i])]);
   const cands = [];
   // The first pass gives its spans in order and without overlaps, so the spans of
   // that pass a later span overlaps are counted with two binary searches.
@@ -1607,25 +2278,13 @@ function redactQuotedCredentials(text) {
       cands.push({ start, end, rule: QUOTED_CREDENTIAL_RULE, text: f.quote + KV_REPLACEMENT + f.quote });
     }
   }
-  if (cands.length === 0) return { sanitized: text, detections: [] };
-  const detections = [];
-  let out = '';
-  let last = 0;
-  for (const e of mergeCandidates(cands)) {
-    out += text.slice(last, e.start) + e.text;
-    last = e.end;
-    detections.push({ rule: e.rule, index: e.start });
-  }
-  return { sanitized: out + text.slice(last), detections };
+  return mergeCandidates(cands).map((e) => ({ start: e.start, end: e.end, text: e.text, det: { rule: e.rule, index: e.start } }));
 }
 
 // The quoted values first (the other rules read one word and would leave the
 // rest of a value behind), then SECRET_PATTERNS.
-function redactCredentials(text) {
-  const quoted = redactQuotedCredentials(text);
-  const rest = redactWith(quoted.sanitized, SECRET_PATTERNS);
-  if (quoted.detections.length === 0) return rest;
-  return { sanitized: rest.sanitized, detections: quoted.detections.concat(rest.detections) };
+function credentialsChain(st) {
+  return withChain(applyEdits(st, quotedCredentialEdits(st.text)), SECRET_PATTERNS);
 }
 
 // Redacts secrets. Every rule runs on the original text and on the text without
@@ -1633,11 +2292,12 @@ function redactCredentials(text) {
 // of what both find, so a secret split by a zero-width or tag character is
 // redacted whole. Texts without invisible characters are handled as before.
 function redactSecrets(text) {
-  const first = redactCredentials(text);
-  if (typeof first.sanitized !== 'string' || !first.sanitized) return first;
-  const second = redactProviderFormats(first.sanitized);
-  if (second.detections.length === 0) return first;
-  return { sanitized: second.sanitized, detections: first.detections.concat(second.detections) };
+  return runChain(secretsChain, text);
+}
+
+function secretsChain(st) {
+  const first = credentialsChain(st);
+  return first.text ? applyEdits(first, providerFormatEdits(first.text)) : first;
 }
 
 // Scrubber secret types that count as provider formats, with the rule id the
@@ -1665,64 +2325,76 @@ const SCRUB_PROVIDER_LABELS = new Map([['DB_PASSWORD', 'URL_PASSWORD']]);
 // The provider token formats of the scrubber engine (GitLab, Slack, Stripe,
 // Google, npm, ...), run on text the SECRET_PATTERNS already redacted. The
 // engine is required here, not at the top, because it requires this file.
-function redactProviderFormats(text) {
+function providerFormatEdits(text) {
   // Only the provider types take part in the overlap resolution: a wider span of another type (such as
   // a NAME=value assignment) would otherwise win it, be dropped here, and leave the key unredacted.
-  const spans = require('./scrub/engine').scan(text, { exact: false, pii: false, types: SCRUB_PROVIDER_RULES })
-    .sort((a, b) => a.start - b.start || b.end - a.end);
-  const detections = [];
-  let out = '';
+  const engine = require('./scrub/engine');
+  const scanOpts = { exact: false, pii: false, types: SCRUB_PROVIDER_RULES };
+  // (a format that follows an escaped line break or tab of JSON text included, see withJsonEscapes in the engine)
+  const spans = engine.scan(text, scanOpts);
+  const edits = [];
   let last = 0;
   for (const s of spans) {
     if (s.start < last) continue;
-    detections.push({ rule: SCRUB_PROVIDER_RULES.get(s.type), index: s.start });
-    out += text.slice(last, s.start) + `[REDACTED_${SCRUB_PROVIDER_LABELS.get(s.type) || s.type}]`;
+    edits.push({ start: s.start, end: s.end, text: `[REDACTED_${SCRUB_PROVIDER_LABELS.get(s.type) || s.type}]`, det: { rule: SCRUB_PROVIDER_RULES.get(s.type), index: s.start } });
     last = s.end;
   }
-  return { sanitized: out + text.slice(last), detections };
+  return edits;
 }
 
 // SCAN_SECRET_PATTERNS alone (`zn-gate scan` runs them last, on text that
 // the other rules and the scrubber already redacted).
 function redactScanRules(text) {
-  return redactWith(text, SCAN_SECRET_PATTERNS);
+  return runChain((st) => withChain(st, SCAN_SECRET_PATTERNS), text);
 }
 
 // redactSecrets plus SCAN_SECRET_PATTERNS, for the lines `zn-gate scan` prints.
-function redactScanSecrets(text) {
-  const first = redactCredentials(text);
-  const second = redactWith(first.sanitized, SCAN_SECRET_PATTERNS);
-  return { sanitized: second.sanitized, detections: first.detections.concat(second.detections) };
+// The value of a member of a JSON object, redacted with its name in front of it as it is written: null unless the
+// name makes the whole value a secret (`"password":"..."`), else the marker that replaces the value.
+function redactNamedValue(name, value) {
+  if (!KV_PREFILTER_RE.test(name)) return null;
+  const key = JSON.stringify(name) + ':"';
+  const out = String(redactSecrets(key + JSON.stringify(value).slice(1)).sanitized);
+  const m = /^(\[REDACTED_[A-Z_]+\])"$/.exec(out.startsWith(key) ? out.slice(key.length) : '');
+  return m ? m[1] : null;
 }
 
-function redactWith(text, patterns) {
-  if (typeof text !== 'string' || !text) {
-    return { sanitized: text, detections: [] };
+function redactScanSecrets(text) {
+  return runChain((st) => withChain(credentialsChain(st), SCAN_SECRET_PATTERNS), text);
+}
+
+// The provider formats of the scrubber engine as {pattern} entries, for startsSecretAt.
+let providerStarts = null;
+function providerStartPatterns() {
+  if (!providerStarts) {
+    providerStarts = require('./scrub/patterns').PATTERNS
+      .filter((p) => SCRUB_PROVIDER_RULES.has(p.type))
+      .map((p) => ({ pattern: p.re }));
   }
-  let sanitized = text;
-  const detections = [];
+  return providerStarts;
+}
+
+// Every rule of `patterns`, one after the other, on a tracked text.
+function withChain(st, patterns) {
+  if (!st.text) return st;
   const budget = { left: MAX_FILTERED_CHARS };
   let view = null;
   let dirty = true;
+  // The rules whose start after a line break says the next line is a secret of its own: for the shared table, the
+  // provider formats too (as in Python, where one list holds both).
+  const lookup = patterns === SECRET_PATTERNS ? patterns.concat(providerStartPatterns()) : patterns;
   for (const item of patterns) {
     if (dirty) {
-      view = invisibleView(sanitized);
+      view = invisibleView(st.text);
       dirty = false;
     }
     const cands = [];
-    ruleCandidates(item, sanitized, view, budget, cands, patterns);
+    ruleCandidates(item, st.text, view, budget, cands, lookup);
     if (cands.length === 0) continue;
-    let out = '';
-    let last = 0;
-    for (const e of mergeCandidates(cands)) {
-      out += sanitized.slice(last, e.start) + e.text;
-      last = e.end;
-      detections.push({ rule: e.rule, index: e.start });
-    }
-    sanitized = out + sanitized.slice(last);
+    st = applyEdits(st, mergeCandidates(cands).map((e) => ({ start: e.start, end: e.end, text: e.text, det: { rule: e.rule, index: e.start } })));
     dirty = true;
   }
-  return { sanitized, detections };
+  return st;
 }
 
 // Tool output can be large (file reads, search results). Instead of the
@@ -1894,6 +2566,9 @@ function sanitizeToolResult(toolOrResult, content, options = {}) {
   // Deep sanitization of objects/arrays
   const detections = [];
   function _sanitize(val) {
+    // Functions are never data: one left in the masked value could run when it is serialized
+    // (a toJSON) and give back text that was not masked.
+    if (typeof val === 'function') return undefined;
     if (typeof val === 'string') {
       const res = redactSecrets(val);
       if (res.detections.length > 0) {
@@ -1965,7 +2640,17 @@ module.exports = {
   redactSecrets,
   QUOTED_CREDENTIAL_RULE,
   redactScanSecrets,
+  redactNamedValue,
   redactScanRules,
+  wrapCutStats,
+  secretAfterEscapes,
+  escapesIn,
+  // The tracked redaction chain, for redactions built on top of redactSecrets (audit.redact).
+  tracked,
+  applyEdits,
+  runChain,
+  secretsChain,
+  withoutEscapeViews,
   isNonSecretValue,
   sanitizeToolResult,
   tooInvisible,
@@ -1974,7 +2659,10 @@ module.exports = {
   MAX_INVISIBLE_CHARS,
   MIN_INVISIBLE_CHECK_CHARS,
   normalizeInput,
+  decodeTagRuns,
   invisibleView,
+  blankEscapes,
+  spaceJson,
   scanWindows,
   truncatedBlocks,
   MAX_SCAN_CHARS,

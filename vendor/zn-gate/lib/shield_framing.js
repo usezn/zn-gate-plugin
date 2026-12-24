@@ -42,8 +42,10 @@ function resolveLimits(env = process.env) {
  * Splits a stream into lines (LF) as Buffers. A line longer than maxBytes is never held in memory: its bytes are
  * counted and dropped up to the next newline, and onOversize gets its length and its first bytes (to find the id).
  * The stream can be paused and resumed by the caller.
+ * With onOversizePiece the oversized line is handed on as it arrives instead: every piece of it, in order, from its
+ * first byte (without the newline), then onOversize as before once the line has ended. Memory stays bounded.
  */
-function createLineReader(stream, { maxBytes, onLine, onOversize, onEnd, headBytes = 4096 }) {
+function createLineReader(stream, { maxBytes, onLine, onOversize, onOversizePiece, onEnd, headBytes = 4096 }) {
   let parts = [];
   let size = 0;
   let head = Buffer.alloc(0);
@@ -73,9 +75,11 @@ function createLineReader(stream, { maxBytes, onLine, onOversize, onEnd, headByt
       addHead(piece);
       if (skipping) {
         skipped += piece.length;
+        if (onOversizePiece && piece.length) onOversizePiece(piece);
       } else if (size + piece.length > maxBytes) {
         skipping = true;
         skipped = size + piece.length;
+        if (onOversizePiece) onOversizePiece(Buffer.concat([...parts, piece]));
         parts = [];
         size = 0;
       } else if (piece.length) {

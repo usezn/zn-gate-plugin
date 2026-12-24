@@ -49,11 +49,13 @@ function normalizeName(name) {
   return String(name).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
 }
 
-const SECRET_NAME = /(?:^|_)(?:token|secret|pwd|passphrase|api_?key|access_?key|private_?key|secret_?key|auth_?key|auth|credentials?|bearer|pat)$|passw(?:or)?d$/;
+const SECRET_NAME = /(?:^|_)(?:(?:token|secret|pwd|passphrase|api_?key|access_?key|private_?key|secret_?key|auth_?key)s?|auth|credentials?|bearer|pat)$|passw(?:or)?ds?$/;
+// Counters and limits that end in "_tokens" are not credentials.
+const NOT_A_CREDENTIAL_TOKENS = /(?:^|_)(?:max|min|total|num|count|prompt|completion|input|output|context|stop|cached|reasoning)_tokens$/;
 // "..._key" names are credentials unless the word before says it is a public
 // or lookup key.
-const KEY_NAME = /_key$/;
-const NOT_A_CREDENTIAL_KEY = /(?:^|_)(?:public|pub|primary|foreign|sort|cache|partition|hash|shard|route|lookup|translation|object|storage|ssh)_key$/;
+const KEY_NAME = /_keys?$/;
+const NOT_A_CREDENTIAL_KEY = /(?:^|_)(?:public|pub|primary|foreign|sort|cache|partition|hash|shard|route|lookup|translation|object|storage|ssh)_keys?$/;
 // Header names that carry a credential whatever they are called.
 const HEADER_NAMES = new Set(['authorization', 'proxy_authorization', 'x_api_key', 'x_auth_token', 'x_access_token', 'cookie']);
 // Words that only say what kind of credential a name holds, not what it is for.
@@ -74,8 +76,9 @@ const NEST_MAX_LINES = 200;
 
 function isSecretName(norm) {
   if (!norm) return false;
+  if (NOT_A_CREDENTIAL_TOKENS.test(norm)) return false;
   if (HEADER_NAMES.has(norm) || SECRET_NAME.test(norm)) return true;
-  return KEY_NAME.test(norm) && norm !== 'key' && !NOT_A_CREDENTIAL_KEY.test(norm);
+  return KEY_NAME.test(norm) && norm !== 'key' && norm !== 'keys' && !NOT_A_CREDENTIAL_KEY.test(norm);
 }
 
 /** Whether a string value, found under a credential name or flag, holds a credential. */
@@ -182,7 +185,7 @@ function followNest(line, toks, nest, ctx) {
   while (i < n) {
     const c = line[i];
     const active = nest.stack.length > 0;
-    if (active) ctx[i] = { top: nest.stack[nest.stack.length - 1], depth: nest.stack.length, name: nest.name };
+    if (active) ctx[i] = { top: nest.stack[nest.stack.length - 1], depth: nest.stack.length, name: nest.name, arrays: nest.stack.every((b) => b === '[') };
     if (c === '"' || c === "'") {
       let j = i + 1;
       while (j < n && line[j] !== c) j += (c === '"' && line[j] === '\\') ? 2 : 1;
@@ -226,10 +229,11 @@ function findMcpConfigSecretSpans(text, options) {
   let ln = 0;
   const add = (kind, name, s, e, silent) => {
     const key = ln + '\0' + kind + '\0' + name;
-    if (seen.has(key)) return;
+    // A second value under the same name on the same line is masked but not reported again.
+    const again = seen.has(key);
     seen.add(key);
     const f = { line: ln, kind, name: safeName(name), start: lineStart + s, end: lineStart + e };
-    if (silent) f.silent = true; // masked for the other rules, never reported
+    if (silent || again) f.silent = true; // masked for the other rules, never reported
     found.push(f);
   };
   let pending = null; // a credential flag whose value is the next string
@@ -256,7 +260,7 @@ function findMcpConfigSecretSpans(text, options) {
             t++;
             continue;
           }
-        } else if (tok.str && inNest.top === '[' && inNest.depth === 1 && pending === null) {
+        } else if (tok.str && inNest.top === '[' && (inNest.depth === 1 || inNest.arrays) && pending === null) {
           pair(inNest.name, tok.text, tok.start + 1, add, ownLogin);
         }
       }

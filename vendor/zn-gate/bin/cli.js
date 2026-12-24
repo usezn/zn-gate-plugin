@@ -38,14 +38,125 @@ require('../lib/warnings').installX25519WarningFilter();
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { outsideRel } = require('../lib/path-outside');
 const { startMcpServer } = require('../lib/mcp');
 const { startMcpShield } = require('../lib/shield');
 const { configureEnvironments } = require('../lib/init');
-const { verifyEvidenceLedger, getEvidenceStats, writeEvidenceExport, startEvidenceUi, recoveryHint, EVIDENCE_FILE } = require('../lib/evidence');
+const { verifyEvidenceLedger, getEvidenceStats, writeEvidenceExport, writeEvidencePack, checkEvidencePack, startEvidenceUi, recoveryHint, EVIDENCE_FILE } = require('../lib/evidence');
+
+// `evidence pack --check DIR`: re-check a finished pack (see checkEvidencePack). Exit 1 when it does not match (3 if ML-DSA-65 verifier unavailable, 2 on invalid args).
+function runEvidencePackCheck(dir, options = {}) {
+  const res = checkEvidencePack(dir, {
+    keyDir: options.keyDir || null,
+    expectKey: options.expectKey || null,
+    requireSignature: Boolean(options.requireSignature),
+  });
+  if (!res.ok) {
+    process.stderr.write(`zn-gate: the pack in ${dir} does NOT check out:\n${res.problems.map((p) => `  - ${p}`).join('\n')}\n`);
+    process.exitCode = res.exitCode || 1;
+    return;
+  }
+  const lines = [`Pack files match manifest.json (${dir}).`];
+  if (res.recomputed > 0) lines.push(`Record hashes recomputed from the pack: ${res.recomputed}.`);
+  for (const n of res.notes) lines.push(`Note: ${n}.`);
+  lines.push(`Records in the log when the pack was made: ${res.log_records === null ? 'unknown' : res.log_records}`);
+  lines.push(`Tip hash when the pack was made: ${res.tip_record_hash === null ? '(none)' : res.tip_record_hash}`);
+  lines.push(`manifest.json sha256: ${res.manifest_sha256}`);
+  if (res.signature && res.signature.present) {
+    lines.push(`Signature: ${res.signature.statusText}`);
+  } else {
+    lines.push('Signature: UNSIGNED (no checkpoint.sig.json in this pack).');
+  }
+  lines.push('Compare the tip hash and the record count with "zn-gate evidence --verify" on the live log, and keep them (and the manifest sha256) somewhere else.');
+  lines.push('This check does not show that the log was not cut short or rewritten as a whole, or that the whole folder was not replaced.');
+  process.stdout.write(lines.join('\n') + '\n');
+}
+
+// `evidence pack --out DIR`: an evidence pack for auditors (see lib/evidence_pack.js). Exit 2 for a
+// refused request, 1 when the chain does not verify (the pack is still written) or the log cannot be read.
+function runEvidencePack(options) {
+  if (options.packCheck) {
+    if (options.packOut) {
+      process.stderr.write('zn-gate: evidence pack --check DIR re-checks a finished pack and cannot be used with --out. Use one or the other.\n');
+      process.exitCode = 2;
+      return;
+    }
+    runEvidencePackCheck(options.packCheck, options);
+    return;
+  }
+  const pack = require('../lib/evidence_pack');
+  const req = pack.validatePackOptions({
+    since: options.packSince, until: options.packUntil, format: options.format, includePreview: options.includePreview,
+  });
+  if (req.error) {
+    process.stderr.write(req.error + '\n');
+    process.exitCode = 2;
+    return;
+  }
+  if (!options.packOut) {
+    process.stderr.write('zn-gate: evidence pack needs --out DIR (a new or empty folder).\n');
+    process.exitCode = 2;
+    return;
+  }
+  const problem = pack.packTargetProblem(options.packOut);
+  if (problem) {
+    process.stderr.write(problem + '\n');
+    process.exitCode = 2;
+    return;
+  }
+  let res;
+  try {
+    res = writeEvidencePack(options.packOut, {
+      since: req.since, until: req.until, format: req.format, includePreview: options.includePreview,
+      generator: `zn-gate ${VERSION}`,
+      keyDir: options.keyDir || undefined,
+    });
+  } catch (err) {
+    process.stderr.write(pack.packStoppedMessage(err, options.packOut) + '\n');
+    process.exitCode = 1;
+    return;
+  }
+  process.stdout.write(`Pack written to ${options.packOut}: ${res.records} records in the period, ${res.undated} undated, `
+    + (res.valid
+      ? `chain intact (${res.total} records in the log, tip ${res.tip_record_hash || 'none'}). `
+        + 'Intact means no record was changed or removed in the middle; it does not show the log was not cut short or rewritten as a whole.\n'
+      : 'chain NOT INTACT.\n'));
+  if (res.signature && res.signature.signed) {
+    process.stdout.write(`Signed with hybrid Ed25519 + ML-DSA-65 key (fingerprint: ${res.signature.key_fingerprint}).\n`);
+  } else if (res.signature && res.signature.note) {
+    process.stdout.write(`${res.signature.note}\n`);
+  }
+  if (!res.valid) {
+    process.stderr.write(`Tamper detected: ${res.error}\n${recoveryHint()}\n`);
+    process.exitCode = 1;
+  }
+}
 const { analyze, analyzeLocal, isCloudEnabled, resolveEndpoint, usesStoredKey, RULES_VERSION } = require('../lib/client');
 const { evaluate, redactSecrets, redactScanSecrets, redactScanRules, SECRET_PATTERNS } = require('../lib/rules');
 // A verdict from the cloud or the ledger can come in any case; compare it the way the MCP server does.
 const isBlockVerdict = (v) => typeof v === 'string' && v.toLowerCase() === 'block';
+// The JSON report that scan --format json writes carries this marker. A file is taken for one
+// only when it parses as the whole report with the types the writer uses; a look-alike (no marker,
+// or a field of the wrong type) is scanned like any other file. The name is never used.
+const SCAN_REPORT_KIND = 'zn-gate-scan';
+const SCAN_REPORT_VERSION = 1;
+const SCAN_REPORT_COUNTS = ['total_files', 'total_skipped', 'total_skipped_dirs', 'total_threats', 'total_secrets'];
+// Exactly the keys the writer sets; 'warning' only when nothing was read. Any other key disqualifies the file.
+const SCAN_REPORT_KEYS = new Set(['report_kind', 'report_version', 'incomplete', 'threats', 'skipped', 'skipped_dirs', 'warning', 'zn_gate_reports', ...SCAN_REPORT_COUNTS]);
+function isOwnScanReport(filePath, content) {
+  if (path.extname(filePath).toLowerCase() !== '.json') return false;
+  let r;
+  try { r = JSON.parse(content); } catch (e) { return false; }
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
+  if (r.report_kind !== SCAN_REPORT_KIND || r.report_version !== SCAN_REPORT_VERSION) return false;
+  if (!SCAN_REPORT_COUNTS.every((k) => Number.isInteger(r[k]) && r[k] >= 0)) return false;
+  if (!Array.isArray(r.zn_gate_reports) || !r.zn_gate_reports.every((s) => typeof s === 'string')) return false;
+  if (typeof r.incomplete !== 'boolean' || !Array.isArray(r.threats) || !Array.isArray(r.skipped) || !Array.isArray(r.skipped_dirs)) return false;
+  if (!Object.keys(r).every((k) => SCAN_REPORT_KEYS.has(k))) return false;
+  if (r.warning !== undefined && typeof r.warning !== 'string') return false;
+  if (r.total_threats !== r.threats.length) return false;
+  return r.threats.every((t) => t && typeof t === 'object' && typeof t.file === 'string' && typeof t.rule === 'string' && (t.type === 'injection' || t.type === 'secret_leak'));
+}
 const { SCRUB_RULES_VERSION } = require('../lib/scrub/patterns');
 const { AUDIT_RULES_VERSION } = require('../lib/audit/rules');
 const { styles, sym, ruleLine } = require('../lib/term');
@@ -256,7 +367,7 @@ COMMANDS:
                       endpoint overrides, permissions, instructions, planted executables
                       [--format text|json|sarif] [--output FILE] [--fail-on high]
                       [--agents claude,codex,cursor,opencode,amazonq,copilot,gemini,all] [--include-home]
-  evidence            Query the local hash-chained decision log and run the UI dashboard
+  evidence            Query the local hash-chained decision log, run the UI dashboard, or write an evidence pack for auditors (evidence pack --out DIR)
   logs                Tail or inspect security event logs
   why [<id>]          Explain, in plain words, the last block in the evidence log (or the record with that id)
   mcp                 Run as standalone bidirectional MCP server for AI agents
@@ -265,6 +376,7 @@ COMMANDS:
   stats               What zn-gate did on this machine (local counts; --days N, --json; "stats share" to opt in)
   report              Weekly report of what zn-gate did on this machine (--since Nd, --json, --no-team-line; nothing is sent)
   pins                Tool pins of the MCP servers that shield wraps ("pins approve <server>|--all" accepts changes)
+  canary              Opt-in canary credentials: a file of fake keys that zn watches ("canary create|status|remove")
   status              Show engine configuration and gateway connectivity
   version, -V         Show package version
 
@@ -369,11 +481,17 @@ INIT --wrap-mcp OPTIONS (each one also selects --wrap-mcp):
                       plugin: use zn-gate uninstall for that)
 
 EVIDENCE OPTIONS:
-  --verify            Verify the SHA-256 hash chain across all records
+  --verify            Check the SHA-256 hash chain across all records and print the tip hash (intact: no record changed or removed in the middle; not proof against truncation or a full rewrite)
   --ui                Launch local zero-dependency audit dashboard in browser
   --export            Export audit records to JSONL or CSV
-  --format <jsonl|csv> Export format (default: jsonl)
+  --format <jsonl|csv|timesketch|timesketch-csv|ocsf> Export format (default: jsonl)
   --output <file>     Write exported audit records to target file
+  --manifest          With --output: also write <file>.manifest.json (what was exported, and whether the chain verified)
+  --include-preview   With --format timesketch, timesketch-csv or ocsf: add the payload preview as zn_payload_preview (with pack: keep payload_preview in the records)
+  --out <dir>         With pack: the new or empty folder to write the evidence pack into
+  --check <dir>       With pack: re-check a finished pack (files against manifest.json, record hashes where possible) and print its tip hash
+  --since <YYYY-MM-DD> With pack: first UTC day to include (inclusive)
+  --until <YYYY-MM-DD> With pack: last UTC day to include (inclusive)
   --port <number>     Set HTTP port for dashboard (default: 3100)
   --tail <number>     Display the last N security records (default: 20)
 
@@ -486,7 +604,7 @@ function homeMcpFiles() {
   return candidates.filter((f) => {
     try {
       const rel = path.relative(realHome, fs.realpathSync(f));
-      if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
+      if (outsideRel(rel)) return false;
       return fs.statSync(f).isFile();
     } catch (e) { return false; }
   });
@@ -499,7 +617,7 @@ function displayPathOf(filePath, homeFiles) {
     let realHome = os.homedir();
     try { realHome = fs.realpathSync(realHome); } catch (e) { /* keep it */ }
     const fromHome = path.relative(realHome, realFolderOf(filePath));
-    if (!fromHome.startsWith('..') && !path.isAbsolute(fromHome)) return '~/' + fromHome.split(path.sep).join('/');
+    if (!outsideRel(fromHome)) return '~/' + fromHome.split(path.sep).join('/');
   }
   return relativeToCwd(filePath);
 }
@@ -655,6 +773,8 @@ Files   : ${files.length} file(s) queued for audit\n
   let totalFindings = 0;
   const findings = [];
   // Queued files that turn out not to be read (binary .key files, read errors).
+  // Files in the scanned folder that look like saved zn-gate reports: analysed like any file, and listed.
+  const ownReports = [];
   let notRead = 0;
 
   for (const filePath of files) {
@@ -726,6 +846,8 @@ Files   : ${files.length} file(s) queued for audit\n
       blocks.push({ rule: 'secret:private_key', line: i, header: h[0].slice(0, 100), reason: TRUNCATED_KEY_REASON });
     }
 
+    const ownReport = isOwnScanReport(filePath, content);
+    if (ownReport) ownReports.push(relPath);
     const seen = new Set();
     for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
       const line = lines[lineIdx].trim();
@@ -804,6 +926,7 @@ Files   : ${files.length} file(s) queued for audit\n
     }
     if (files.length - notRead === 0) process.stdout.write(`::warning title=Nothing scanned::${ghMessage(nothingScanned)}\n`);
     if (totalFindings === 0 && incomplete) process.stdout.write(`::warning title=Incomplete scan::${ghMessage(incompleteNote + (options.allowPartial ? ' (accepted with --allow-partial)' : ': exit code 3, use --allow-partial to accept'))}\n`);
+    if (ownReports.length) process.stdout.write('::notice title=zn-gate reports::' + ghMessage('Note: ' + ownReports.length + ' file(s) look like saved zn-gate reports; save reports outside the scanned folder so a later scan does not report their quoted findings again') + '\n');
     const dirNote = files.skippedDirs.length ? ` and ${files.skippedDirs.length} director${files.skippedDirs.length === 1 ? 'y' : 'ies'} skipped` : '';
     process.stdout.write(`\n[zn-gate] Scanned ${files.length - notRead} files (${files.skipped.length} not scanned${dirNote}). Found ${totalSecrets} secrets and ${totalThreats} security threats.\n`);
     process.exitCode = coverageExit();
@@ -811,9 +934,13 @@ Files   : ${files.length} file(s) queued for audit\n
   }
   if (format === 'json') {
     process.stdout.write(JSON.stringify({
+      report_kind: SCAN_REPORT_KIND,
+      report_version: SCAN_REPORT_VERSION,
       total_files: files.length - notRead,
       total_skipped: files.skipped.length,
       total_skipped_dirs: files.skippedDirs.length,
+      // Saved zn-gate reports found in the folder: analysed like any file, and listed here.
+      zn_gate_reports: ownReports,
       // Every finding, secrets included (as before); total_secrets counts the secrets alone.
       total_threats: totalFindings,
       total_secrets: totalSecrets,
@@ -845,6 +972,7 @@ Files   : ${files.length} file(s) queued for audit\n
     }
   }
 
+  const reportLine = ownReports.length ? 'Note: ' + ownReports.length + ' file(s) look like saved zn-gate reports; save reports outside the scanned folder so a later scan does not report their quoted findings again\n' : '';
   const resultParts = [];
   if (totalSecrets) resultParts.push(`${totalSecrets} SECRET(S) FOUND`);
   if (totalThreats) resultParts.push(`${totalThreats} THREAT(S) FOUND`);
@@ -856,7 +984,7 @@ Files   : ${files.length} file(s) queued for audit\n
 ${ruleLine(process.env, 77)}
 Audit Result : ${totalFindings === 0 ? (files.length - notRead === 0 ? col.yellow('NOTHING SCANNED') : incomplete ? col.yellow(options.allowPartial ? 'PASSED - NO THREATS DETECTED (PARTIAL COVERAGE)' : 'INCOMPLETE - SOME FILES WERE NOT READ') : col.green('PASSED - NO THREATS DETECTED')) : col.red(`FAILED - ${resultParts.join(', ')}`)}
 Files Scanned: ${files.length - notRead}
-Files Skipped: ${files.skipped.length}${files.skipped.length ? ' (not read: see below)' : ''}
+${reportLine}Files Skipped: ${files.skipped.length}${files.skipped.length ? ' (not read: see below)' : ''}
 Status       : ${status}
 ${ruleLine(process.env, 77)}\n
 `);
@@ -906,7 +1034,10 @@ async function runScanPackage(args, options) {
   try {
     pkg = await fetchPackageForScan(spec);
   } catch (err) {
-    return fail(err.message);
+    // When a proxy never answers, Node's fetch keeps the socket of the aborted request open, and that keeps the
+    // process alive after the message. Exit once the message is written, so the command never hangs.
+    process.stderr.write('zn-gate scan: ' + err.message + '\n', () => process.exit(2));
+    return 2;
   }
   const label = 'npm ' + pkg.name + '@' + pkg.version;
   try {
@@ -999,6 +1130,7 @@ async function runReachCommand(rest) {
       continue;
     }
     if (a === '--json' || a === '--sarif') {
+      if (format === a.slice(2)) return usage(a + ' was given more than once');
       if (format !== 'text') return usage('choose one of --json and --sarif');
       format = a.slice(2);
       continue;
@@ -1138,8 +1270,62 @@ function expandEqualsOptions(command, args) {
 // the options the command takes are listed. -h, --help, -V and --version are handled by the general code, so they pass.
 const GLOBAL_OPTIONS = ['-h', '--help', '-V', '--version'];
 const STATUS_OPTIONS = ['--key', '--stage', '--url', '--local-only', '--verbose'];
-const EVIDENCE_VALUE_OPTIONS = ['--format', '--output', '--port', '--tail'];
-const EVIDENCE_OPTIONS = ['--verify', '--ui', '--export', ...EVIDENCE_VALUE_OPTIONS];
+const EVIDENCE_VALUE_OPTIONS = ['--format', '--output', '--port', '--tail', '--out', '--check', '--since', '--until', '--anchor', '--key-dir', '--expect-key'];
+// True when the path exists as anything, a dangling link included (existsSync follows links).
+// --output never writes through a link: a symlink, a Windows junction or another reparse point is refused.
+function linkRefusal(p) {
+  return `zn-gate: ${p} is a link to another file. zn-gate does not write through links, so nothing was written. Remove the link or choose another --output.\n`;
+}
+
+function isLinkPath(p) {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+// Opens a new temporary file next to the --output path, for the export to be written to. The requested path itself
+// is never opened for writing: the temporary file is created exclusively (O_EXCL, owner-only) and replaced onto the
+// path by finishExportOutput once the export is complete. Replacing swaps the directory entry, so a link planted at
+// the path after any check is replaced, never followed. A link already at the path is refused first.
+// Returns { fd, tmp }.
+function openExportOutput(p) {
+  if (isLinkPath(p)) throw Object.assign(new Error('output is a link'), { code: 'LINK_REFUSED' });
+  const dir = path.dirname(path.resolve(p));
+  for (let attempt = 0; ; attempt++) {
+    const tmp = path.join(dir, `.zn-export-${process.pid}-${require('crypto').randomBytes(6).toString('hex')}.tmp`);
+    try {
+      return { fd: fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600), tmp };
+    } catch (err) {
+      if (err.code !== 'EEXIST' || attempt >= 5) {
+        err.path = p; // name the requested output, not the temporary file
+        throw err;
+      }
+    }
+  }
+}
+
+// Replaces the --output path with the finished temporary file, in one atomic step.
+function finishExportOutput(tmp, p) {
+  try {
+    fs.renameSync(tmp, p);
+  } catch (err) {
+    err.writeError = true;
+    err.path = p;
+    throw err;
+  }
+}
+
+function discardExportOutput(tmp) {
+  try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+}
+
+function lstatExists(p) {
+  try { fs.lstatSync(p); return true; } catch { return false; }
+}
+
+const EVIDENCE_OPTIONS = ['--verify', '--ui', '--export', '--manifest', '--include-preview', '--require-checkpoints', '--require-signature', '--rotate', '--print', ...EVIDENCE_VALUE_OPTIONS];
 
 function fixedOptionProblem(label, args, accepted, valueOptions = [], start = 1) {
   for (let i = start; i < args.length; i++) {
@@ -1219,7 +1405,7 @@ async function main() {
     return;
   }
 
-  if (BROKER_COMMANDS.has(args[0]) && (args[0] === 'uninstall' || !(args.length === 2 && (args[1] === '-h' || args[1] === '--help')))) {
+  if (BROKER_COMMANDS.has(args[0]) && (args[0] === 'uninstall' || args[0] === 'hooks' || !(args.length === 2 && (args[1] === '-h' || args[1] === '--help')))) {
     await runBrokerCommand(args[0], args.slice(1));
     return;
   }
@@ -1253,12 +1439,21 @@ async function main() {
     apiKey: process.env.ZN_API_KEY,
     stage: process.env.ZN_STAGE || 'v30',
     apiUrl: process.env.ZN_API_URL,
-    localOnly: process.env.ZN_LOCAL_ONLY === 'true',
+    localOnly: require('../lib/env-flag').localOnlyEnv(),
     dryRun: args.includes('--dry-run'),
     shadow: args.includes('--shadow'),
     revert: args.includes('--revert'),
     verify: args.includes('--verify'),
+    requireCheckpoints: args.includes('--require-checkpoints'),
+    requireSignature: args.includes('--require-signature'),
+    rotate: args.includes('--rotate'),
+    print: args.includes('--print'),
+    anchor: null,
+    keyDir: null,
+    expectKey: null,
     export: args.includes('--export'),
+    manifest: args.includes('--manifest'),
+    includePreview: args.includes('--include-preview'),
     format: 'jsonl',
     output: null,
     ui: args.includes('--ui'),
@@ -1289,6 +1484,24 @@ async function main() {
       options.formatGiven = true;
     } else if (args[i] === '--output' && args[i + 1]) {
       options.output = args[++i];
+    } else if (args[i] === '--out' && args[i + 1]) {
+      options.packOut = args[++i];
+    } else if (args[i] === '--check' && args[i + 1]) {
+      options.packCheck = args[++i];
+    } else if (args[i] === '--since' && args[i + 1]) {
+      options.packSince = args[++i];
+    } else if (args[i] === '--until' && args[i + 1]) {
+      options.packUntil = args[++i];
+    } else if (['--anchor', '--key-dir', '--expect-key'].includes(args[i]) && !args[i + 1]) {
+      // Dropping the option would run a weaker check and report success (an unset variable in a script).
+      process.stderr.write(`zn-gate: ${args[i]} needs a value.\n`);
+      process.exit(2);
+    } else if (args[i] === '--anchor') {
+      options.anchor = args[++i];
+    } else if (args[i] === '--key-dir') {
+      options.keyDir = args[++i];
+    } else if (args[i] === '--expect-key') {
+      options.expectKey = args[++i];
     } else if (args[i] === '--include' && args[i + 1]) {
       options.include = args[++i];
     } else if (args[i] === '--exclude' && args[i + 1]) {
@@ -1386,12 +1599,93 @@ ${ruleLine(process.env, 60)}\n`);
     return;
   }
 
+  if (command === 'evidence' && options.packCheck && args[1] !== 'pack') {
+    process.stderr.write('zn-gate: --check DIR works only with evidence pack: zn-gate evidence pack --check DIR.\n');
+    process.exitCode = 2;
+    return;
+  }
+
+  if (command === 'evidence' && args[1] === 'pack') {
+    runEvidencePack(options);
+    return;
+  }
+
+  if (command === 'evidence' && args[1] === 'keygen') {
+    const ck = require('../lib/evidence_checkpoints');
+    const res = options.rotate
+      ? ck.rotateKeys({ ledgerPath: EVIDENCE_FILE, keyDir: options.keyDir || undefined, verifyLedgerFn: verifyEvidenceLedger })
+      : ck.keygen({ ledgerPath: EVIDENCE_FILE, keyDir: options.keyDir || undefined, verifyLedgerFn: verifyEvidenceLedger });
+    if (res.exitCode !== 0) {
+      process.stderr.write(`zn-gate: ${res.error}\n`);
+      process.exitCode = res.exitCode;
+      return;
+    }
+    if (options.rotate) {
+      process.stdout.write(`Rotated hybrid Ed25519 + ML-DSA-65 checkpoint keys.\n`);
+      process.stdout.write(`  New Key Fingerprint : ${res.key_fingerprint}\n`);
+      process.stdout.write(`  New Key ID          : ${res.key_id}\n`);
+      process.stdout.write(`  Next Step           : Save this fingerprint off-host and update any --expect-key record.\n`);
+    } else {
+      process.stdout.write(`Generated hybrid Ed25519 + ML-DSA-65 checkpoint keys in ${res.key_dir}.\n`);
+      process.stdout.write(`  Key Fingerprint : ${res.key_fingerprint}\n`);
+      process.stdout.write(`  Key ID          : ${res.key_id}\n`);
+      if (res.initial_checkpoint) {
+        process.stdout.write(`  Initial Checkpoint : record_count=${res.initial_checkpoint.record_count} hash=${res.initial_checkpoint.checkpoint_hash}\n`);
+      } else if (res.note) {
+        process.stdout.write(`  Note            : ${res.note}\n`);
+      }
+      process.stdout.write(`  Save this 64-hex key fingerprint outside this machine to detect whole-log rewrite or truncation.\n`);
+    }
+    return;
+  }
+
+  if (command === 'evidence' && args[1] === 'checkpoint') {
+    const ck = require('../lib/evidence_checkpoints');
+    if (options.print) {
+      const res = ck.verifyCheckpoints({
+        ledgerPath: EVIDENCE_FILE,
+        keyDir: options.keyDir || undefined,
+        verifyLedgerFn: verifyEvidenceLedger,
+        requireCheckpoints: true,
+      });
+      if (res.exitCode !== 0) {
+        process.stderr.write(`zn-gate: ${res.error}\n`);
+        process.exitCode = res.exitCode;
+        return;
+      }
+      process.stdout.write(res.latest_line + '\n');
+      process.stderr.write(`key_fingerprint=${res.key_fingerprint} record_count=${res.latest_record_count} checkpoint_hash=${res.latest_checkpoint_hash}\n`);
+      return;
+    }
+    const res = ck.createCheckpoint({ ledgerPath: EVIDENCE_FILE, keyDir: options.keyDir || undefined, verifyLedgerFn: verifyEvidenceLedger });
+    if (res.exitCode !== 0) {
+      process.stderr.write(`zn-gate: ${res.error}\n`);
+      process.exitCode = res.exitCode;
+      return;
+    }
+    process.stdout.write(`Signed hybrid Ed25519 + ML-DSA-65 checkpoint written.\n`);
+    process.stdout.write(`  Record Count    : ${res.checkpoint.record_count}\n`);
+    process.stdout.write(`  Checkpoint Hash : ${res.checkpoint.checkpoint_hash}\n`);
+    process.stdout.write(`  Key Fingerprint : ${res.checkpoint.key_fingerprint}\n`);
+    return;
+  }
+
   if (command === 'evidence' || command === 'logs' || command === 'export') {
     if (command === 'export' || options.export) {
       const format = (options.format || 'jsonl').toLowerCase();
-      if (format !== 'jsonl' && format !== 'csv') {
+      if (!require('../lib/evidence_export').EXPORT_FORMATS.includes(format)) {
         const shown = String(options.format).replace(/[^\x20-\x7e]/g, '?').slice(0, 40);
-        process.stderr.write(`zn-gate: unknown --format "${shown}". The valid formats are jsonl and csv.\n`);
+        process.stderr.write(`zn-gate: unknown --format "${shown}". The valid formats are jsonl, csv, timesketch, timesketch-csv and ocsf.\n`);
+        process.exitCode = 2;
+        return;
+      }
+      if (options.includePreview && !require('../lib/evidence_export').EVENT_FORMATS.has(format)) {
+        process.stderr.write('zn-gate: --include-preview works only with --format timesketch, timesketch-csv or ocsf.\n');
+        process.exitCode = 2;
+        return;
+      }
+      if (options.manifest && !options.output) {
+        process.stderr.write('zn-gate: --manifest needs --output FILE.\n');
         process.exitCode = 2;
         return;
       }
@@ -1399,6 +1693,7 @@ ${ruleLine(process.env, 60)}\n`);
       // in bounded memory. The output file is opened first, so a path that cannot be written fails
       // before anything is read.
       let out = process.stdout;
+      let outTmp = null;
       if (options.output) {
         // Checked before the output is opened, so neither file is touched when the output is the log.
         if (isEvidenceLogFile(options.output, EVIDENCE_FILE)) {
@@ -1406,26 +1701,47 @@ ${ruleLine(process.env, 60)}\n`);
           process.exitCode = 2;
           return;
         }
+        if (isLinkPath(options.output)) {
+          process.stderr.write(linkRefusal(options.output));
+          process.exitCode = 2;
+          return;
+        }
+        if (options.manifest && lstatExists(`${options.output}.manifest.json`)) {
+          process.stderr.write(`zn-gate: ${options.output}.manifest.json already exists or is a link; --manifest does not overwrite it. Remove it or choose another --output.
+`);
+          process.exitCode = 2;
+          return;
+        }
         try {
-          out = fs.createWriteStream(options.output, { fd: fs.openSync(options.output, 'w') });
+          const opened = openExportOutput(options.output);
+          outTmp = opened.tmp;
+          out = fs.createWriteStream(options.output, { fd: opened.fd });
         } catch (err) {
+          if (err.code === 'LINK_REFUSED') {
+            process.stderr.write(linkRefusal(options.output));
+            process.exitCode = 2;
+            return;
+          }
           process.stderr.write((fsErrorText(err, options.output) || humanError(err)) + '\n');
           process.exit(1);
         }
       }
       let res;
       try {
-        res = await writeEvidenceExport(EVIDENCE_FILE, format, out);
+        res = await writeEvidenceExport(EVIDENCE_FILE, format, out, { includePreview: options.includePreview });
         if (out !== process.stdout) {
           await new Promise((resolve, reject) => {
             const fail = (e) => { if (e) e.writeError = true; reject(e); };
             out.once('error', fail);
             out.end((e) => (e ? fail(e) : resolve()));
           });
+          finishExportOutput(outTmp, options.output);
+          outTmp = null;
         }
       } catch (err) {
         if (out !== process.stdout) out.destroy();
-        const incomplete = options.output ? ` ${options.output} is incomplete: do not use it.` : '';
+        if (outTmp) discardExportOutput(outTmp);
+        const incomplete = options.output ? ` ${options.output} was not written.` : '';
         if (err && err.writeError) {
           process.stderr.write((fsErrorText(err, options.output) || humanError(err)) + incomplete + '\n');
         } else {
@@ -1438,6 +1754,26 @@ ${ruleLine(process.env, 60)}\n`);
       if (options.output) {
         process.stdout.write(`Exported ${res.total} audit records to ${options.output} (Integrity: ${res.valid ? 'VALID' : 'TAMPERED'}).\n`);
       }
+      if (options.manifest) {
+        const exportLib = require('../lib/evidence_export');
+        try {
+          const exportSha256 = await exportLib.sha256File(options.output);
+          const text = exportLib.manifestText({
+            format, source: require('path').basename(EVIDENCE_FILE), res, exportSha256, generator: `zn-gate ${VERSION}`,
+          });
+          fs.writeFileSync(`${options.output}.manifest.json`, text, { flag: 'wx' });
+        } catch (err) {
+          if (err && err.code === 'EEXIST') {
+            process.stderr.write(`zn-gate: ${options.output}.manifest.json already exists or is a link; --manifest does not overwrite it. Remove it or choose another --output.
+`);
+            process.exitCode = 2;
+            return;
+          }
+          process.stderr.write(`zn-gate: the manifest was not written. ${err.message}\n`);
+          process.exitCode = 1;
+          return;
+        }
+      }
       // A log whose chain does not verify in full is not proof: exit 1, like --verify.
       if (!res.valid) process.exitCode = 1;
       return;
@@ -1449,10 +1785,24 @@ ${ruleLine(process.env, 60)}\n`);
     }
 
     if (options.verify) {
+      const ck = require('../lib/evidence_checkpoints');
+      const ckRes = ck.verifyCheckpoints({
+        ledgerPath: EVIDENCE_FILE,
+        keyDir: options.keyDir || undefined,
+        verifyLedgerFn: verifyEvidenceLedger,
+        requireCheckpoints: options.requireCheckpoints,
+        anchor: options.anchor,
+        expectKey: options.expectKey,
+      });
+      if (ckRes.exitCode === 2 || ckRes.exitCode === 3) {
+        process.stderr.write(`zn-gate: ${ckRes.error}\n`);
+        process.exitCode = ckRes.exitCode;
+        return;
+      }
       const verification = verifyEvidenceLedger();
       let integrity;
       if (verification.valid) {
-        integrity = sym(process.env, '✔', col.green) + col.green('ALL SHA-256 HASHES VERIFIED (IMMUTABLE)');
+        integrity = sym(process.env, '✔', col.green) + col.green('CHAIN INTACT (no record was changed or removed in the middle)');
       } else if (verification.truncated_tail) {
         integrity = sym(process.env, '✖', col.red) + col.red('LAST RECORD INCOMPLETE: CUT OFF OR REMOVED (NOT VERIFIED)');
       } else {
@@ -1463,13 +1813,30 @@ ${sym(process.env, '🔒')}Cryptographic Evidence Ledger Verification:
   Ledger Path   : ${EVIDENCE_FILE}
   Total Records : ${verification.total}
   Integrity     : ${integrity}
-\n`);
+${verification.valid ? `  Tip Hash      : ${verification.tip_record_hash || '(none: the log is empty)'}
+  Note          : This does not prove the log was not cut short or rewritten as a whole. Keep the record count and the tip hash somewhere else and compare them later.
+` : ''}\n`);
       if (!verification.valid) {
         const next = verification.truncated_tail
           ? `The first ${verification.verified} records verified; the last line is incomplete (cut off by a crash, or removed by someone). ${recoveryHint()}`
           : recoveryHint();
         process.stdout.write(`  Details: ${verification.error}\n  ${next}\n\n`);
-        process.exit(1);
+        process.exitCode = 1;
+        return;
+      }
+      if (ckRes.exitCode !== 0) {
+        process.stderr.write(`zn-gate: checkpoint verification FAILED: ${ckRes.error}\n`);
+        process.exitCode = ckRes.exitCode;
+        return;
+      }
+      if (ckRes.hasCheckpoints) {
+        process.stdout.write(`  Checkpoints   : ${ckRes.verified_count} verified (latest record_count=${ckRes.latest_record_count}, timestamp_utc=${ckRes.latest_timestamp_utc})\n`);
+        process.stdout.write(`  Signer Key    : ${ckRes.key_fingerprint}\n`);
+        process.stdout.write(`  Scope Note    : Hybrid Ed25519 + ML-DSA-65 (FIPS 204) signatures over the ledger chain head; timestamps are local clock (not a trusted TSA) and keys are local. Compare against an off-host anchor to detect whole-log rewrite or truncation.\n`);
+        if (ckRes.rotation_notice) process.stdout.write(`  Notice        : ${ckRes.rotation_notice}\n`);
+        if (ckRes.tail_warning) process.stderr.write(`  ${ckRes.tail_warning}\n`);
+      } else {
+        process.stdout.write(`  Checkpoints   : ${ckRes.message}\n`);
       }
       return;
     }
@@ -1527,6 +1894,12 @@ Recent Events (last ${Math.min(options.tail, stats.total)}):
     // Lists the installed hooks and whether each is OK, stale or broken; reads files only.
     const hl = require('../lib/hooks-list');
     process.exitCode = hl.report(hl.listHooks({}));
+    try {
+      // Same settings-file check as `check`: a file that exists but cannot be used makes this exit 1.
+      const bad = require('../lib/user-config').problems();
+      for (const p of bad) process.stdout.write('Settings: ' + p.message + '\n');
+      if (bad.length > 0) { process.stdout.write('\n'); process.exitCode = 1; }
+    } catch (_) { /* the list never fails on this lookup */ }
     return;
   }
 
@@ -1544,12 +1917,19 @@ Recent Events (last ${Math.min(options.tail, stats.total)}):
       const data = await zc.check({});
       let rulesErrors = [];
       try { rulesErrors = require('../lib/rules').loadCustomConfig(true).errors.map(String); } catch (_) { /* never fails on the rules file */ }
-      const out = zc.toJson(data, { version: require('../package.json').version, rulesErrors });
+      const configProblems = require('../lib/user-config').problems();
+      const out = zc.toJson(data, { version: require('../package.json').version, rulesErrors, configProblems });
       process.stdout.write(JSON.stringify(out, null, 2) + '\n');
       process.exitCode = out.exit_code;
       return;
     }
     process.exitCode = zc.report(await zc.check({}));
+    try {
+      // A settings file that exists but cannot be used: the hooks run with their strictest settings, so say so and fail.
+      const bad = require('../lib/user-config').problems();
+      for (const p of bad) process.stdout.write('Settings: ' + p.message + '\n');
+      if (bad.length > 0) { process.stdout.write('\n'); process.exitCode = 1; }
+    } catch (_) { /* the check never fails on this lookup */ }
     process.stdout.write('\n' + require('../lib/stats').latencyReport({ off: !statsWereOn }) + '\n');
     try {
       const cfg = require('../lib/rules').loadCustomConfig(true);
@@ -1561,6 +1941,25 @@ Recent Events (last ${Math.min(options.tail, stats.total)}):
       }
     } catch (_) { /* the check never fails on the rules file */ }
     try {
+      // Keys of zn.config.json that zn does not read: a misspelled protection key would leave that protection off. Never changes the exit code.
+      const rf = require('../lib/config-keys').inspectRulesFile(process.cwd());
+      if (rf.notes.length > 0) {
+        process.stdout.write('Project rules: ' + rf.file + ' has settings zn does not use, so each is ignored:\n');
+        for (const w of rf.notes.slice(0, 20)) process.stdout.write('  - ' + w + '\n');
+        process.stdout.write('\n');
+      }
+    } catch (_) { /* the check never fails on the rules file */ }
+    try {
+      // Keys and values of ~/.zn/config.json that zn does not read or understand, and misspelled ZN_ variables. Never changes the exit code.
+      const ck = require('../lib/config-keys');
+      const found = ck.inspectUserConfig();
+      if (found.length > 0) {
+        process.stdout.write('Settings: ' + found.length + ' thing' + (found.length > 1 ? 's' : '') + ' to fix in your configuration (each one is ignored until it is fixed):\n');
+        for (const n of found.slice(0, 20)) process.stdout.write('  - ' + n + '\n');
+        process.stdout.write('\n');
+      }
+    } catch (_) { /* the check never fails on the settings file */ }
+    try {
       // One line on hook health from the same helper as `check --hooks`; it never changes the exit code.
       const hl = require('../lib/hooks-list');
       const line = hl.summaryLine(hl.listHooks({}));
@@ -1571,6 +1970,11 @@ Recent Events (last ${Math.min(options.tail, stats.total)}):
 
   if (command === 'pins') {
     process.exitCode = await require('../lib/pins-cli').run(args.slice(1));
+    return;
+  }
+
+  if (command === 'canary') {
+    process.exitCode = require('../lib/canary-cli').run(args.slice(1));
     return;
   }
 
@@ -1641,6 +2045,7 @@ ${sym(process.env, '🛡️', undefined, '  ')}zn-gate Status:
         try { mcp = (JSON.parse(require('fs').readFileSync(claudeJson, 'utf8')).mcpServers || {}).secrets || null; } catch (_) { /* not registered */ }
         const notes = require('../lib/agents/managed-policy').claudeCodePolicyWarnings({
           userSettings: [path.join(cc.configDir(), 'settings.json')],
+          projectCwd: process.cwd(),
           mcp: Boolean(mcp && JSON.stringify(mcp).includes('secrets-mcp')),
           mcpCommand: mcp && mcp.command ? [mcp.command, ...(Array.isArray(mcp.args) ? mcp.args : [])] : null,
         });

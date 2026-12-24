@@ -16,6 +16,24 @@ const ADAPTERS = {
   zcode: () => require('./zcode'),
 };
 
+// How people name each agent in a sentence. Keyed by the ids of ADAPTERS above (a test fails when one is missing).
+const LABELS = {
+  'claude-code': 'Claude Code',
+  codex: 'Codex CLI',
+  cursor: 'Cursor',
+  opencode: 'OpenCode',
+  antigravity: 'Antigravity',
+  copilot: 'GitHub Copilot',
+  gemini: 'Gemini CLI',
+  zcode: 'ZCode desktop app',
+};
+
+/** The supported agents as one list for a sentence: "A, B and C", in the order of ADAPTERS. */
+function supportedAgentsText() {
+  const names = Object.keys(ADAPTERS).map((id) => LABELS[id] || id);
+  return names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+}
+
 const ALIASES = { claude: 'claude-code', claudecode: 'claude-code', 'gemini-cli': 'gemini', geminicli: 'gemini', 'z.ai': 'zcode', zai: 'zcode' };
 
 const has = (obj, key) => Object.hasOwn(obj, key);
@@ -69,4 +87,4 @@ function listAdapters() {
   return Object.keys(ADAPTERS);
 }
 
-module.exports = { getAdapter, listAdapters, unsupportedAgentMessage, AGENT_IDS: Object.freeze(Object.keys(ADAPTERS)) };
+module.exports = { getAdapter, listAdapters, unsupportedAgentMessage, supportedAgentsText, AGENT_LABELS: Object.freeze({ ...LABELS }), AGENT_IDS: Object.freeze(Object.keys(ADAPTERS)) };

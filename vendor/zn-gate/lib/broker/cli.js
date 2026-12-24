@@ -77,7 +77,8 @@ function needHuman(io, what) {
 }
 
 async function vaultOf(io) {
-  if (!io.vault) io.vault = await deps.loadVault();
+  // The person's own commands (zn secret ..., zn env shadow): ZN_HOME moves the vault here, as for zn unlock.
+  if (!io.vault) io.vault = await deps.loadVault({ environmentHome: true });
   return io.vault;
 }
 
@@ -556,10 +557,29 @@ async function hooks(args, io) {
     }
   }
   const report = action === 'install' ? adapter.install(opts) : adapter.uninstall(opts);
+  let registryWarning = null;
+  // Project hooks are written inside the project: remember the folder, so `zn-gate uninstall` can clean it later.
+  // ZCode ignores project hooks, so there is nothing to remember for it.
+  if (opts.scope === 'project' && adapter.id !== 'zcode') {
+    const reg = require('../project-registry');
+    if (action === 'install') {
+      const rec = reg.tryAdd(io.cwd, adapter.id, { home: io.home, env: io.env });
+      if (!rec.ok) {
+        // The install worked, so it stays a success; but `zn-gate uninstall` cannot find this project without the record.
+        const file = reg.registryFile({ home: io.home, env: io.env });
+        const why = rec.reason === 'full' ? 'the list already holds ' + reg.MAX_ENTRIES + ' projects and zn does not drop recorded ones'
+          : rec.reason === 'unreadable' ? file + ' cannot be read, so zn left it unchanged'
+            : 'the list could not be written';
+        registryWarning = 'zn could not record this project (' + why + '), so `zn-gate uninstall` will not find it. ' +
+          'To remove these hooks later, run `' + require('../zn-command').znCommand('hooks uninstall ' + adapter.id + ' --project') + '` in this folder.';
+      }
+    } else reg.remove(io.cwd, adapter.id, { home: io.home, env: io.env });
+  }
   out(io, (action === 'install' ? 'Installed' : 'Removed') + ' zn hooks for ' + adapter.id + ' in ' + report.settings);
   if (report.backup) out(io, '  backup: ' + report.backup);
   if (report.mcp) out(io, '  MCP server "secrets": ' + report.mcp);
   for (const w of report.warnings || []) out(io, '  note: ' + w);
+  if (registryWarning) out(io, '  warning: ' + registryWarning);
   if (action === 'install' && /_npx[\\/]/.test(__dirname)) {
     out(io, '  note: zn is running from the npx cache; install it (npm i -g zn-gate) so the hook path stays valid.');
   }
@@ -571,7 +591,7 @@ async function hooks(args, io) {
 const HELP = {
   'hooks': [
     hooksUsage(),
-    'Adds the zn hooks to a coding agent, or removes them again.',
+    'Adds the zn hooks to a coding agent, or removes them again. It needs an interactive terminal: run it yourself, not through an agent or a script.',
     '  install     add the hooks (and the secrets MCP server unless --no-mcp)',
     '  uninstall   remove them',
     '  --project   change the settings of this project instead of your user settings',

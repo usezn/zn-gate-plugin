@@ -15,13 +15,15 @@ const fs = require('fs');
 const { LINE_BREAKS } = require('../linear-text');
 const os = require('os');
 const path = require('path');
-const { parseJsonc, parseToml } = require('./parse');
+const { outsideRel } = require('../path-outside');
+const { parseJsonc, parseToml, openCodeMcp } = require('./parse');
 const { readableWindowsCommand } = require('../shell-quote');
 const P = require('./patterns');
 const { BY_ID, RANK } = require('./rules');
 const mcpSecrets = require('../mcp-secrets');
 const { pruneInfo } = require('../prune');
 const { BMP_CLASS } = require('../invisible');
+const { monotonicNow } = require('../monotonic');
 
 const AGENTS = ['claude', 'codex', 'cursor', 'opencode', 'amazonq', 'copilot', 'gemini'];
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -67,7 +69,9 @@ function secretSpans(text) {
   const e = engine();
   if (!e || !text) return [];
   try {
-    return e.scan(text, { exact: false, pii: false });
+    // cutAtEscape: a span of the view without escapes ends at an escape run before a secret name, which the
+    // name-based rules below then mask with that name.
+    return e.scan(text, { exact: false, pii: false, cutAtEscape: true });
   } catch (_) {
     return [];
   }
@@ -75,15 +79,46 @@ function secretSpans(text) {
 
 /** Text with every detected secret replaced by [REDACTED:<TYPE>]. */
 function redact(text) {
-  let s = String(text == null ? '' : text);
-  const spans = secretSpans(s).sort((a, b) => b.start - a.start);
-  for (const sp of spans) s = s.slice(0, sp.start) + '[REDACTED:' + sp.type + ']' + s.slice(sp.end);
-  try { s = rules().redactSecrets(s).sanitized; } catch (_) { /* keep scrubber result */ }
+  const s = String(text == null ? '' : text);
+  // Each step records the original range of what it writes, so a text with terminal escape sequences is redacted
+  // as before they were read and with them, and the masked spans of both are united: never less than before.
+  return rules().runChain(redactChain, s).sanitized;
+}
+
+// A String.replace step on a tracked text: same matches and replacements, recorded as edits.
+function replaceTracked(st, re, fn) {
+  const edits = [];
+  st.text.replace(re, (...args) => {
+    const m = args[0];
+    const named = typeof args[args.length - 1] === 'object';
+    const offset = args[args.length - (named ? 3 : 2)];
+    const out = fn(...args);
+    if (out !== m) edits.push({ start: offset, end: offset + m.length, text: out });
+    return out;
+  });
+  return rules().applyEdits(st, edits);
+}
+
+const URL_USER_RE = /(\b[a-z][a-z0-9+.-]{1,15}:\/\/)[^\s/@'"]{1,256}@/gi;
+const URL_QUERY_RE = /(\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s?#'"]{1,2048})[?#][^\s'"]{1,4096}/gi;
+
+function redactChain(st) {
+  const R = rules();
+  const edits = [];
+  let last = 0;
+  for (const sp of secretSpans(st.text).sort((a, b) => a.start - b.start || b.end - a.end)) {
+    if (sp.start < last) continue;
+    edits.push({ start: sp.start, end: sp.end, text: '[REDACTED:' + sp.type + ']' });
+    last = sp.end;
+  }
+  st = R.applyEdits(st, edits);
+  try { st = R.secretsChain(st); } catch (_) { /* keep scrubber result */ }
   // Credentials in URLs (https://user:pass@host), and their query strings and
   // fragments, which often carry keys (?key=..., #access_token=...).
-  s = s.replace(/(\b[a-z][a-z0-9+.-]{1,15}:\/\/)[^\s/@'"]{1,256}@/gi, '$1[REDACTED]@');
-  s = s.replace(/(\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s?#'"]{1,2048})[?#][^\s'"]{1,4096}/gi, '$1?[REDACTED]');
-  return redactByContext(s);
+  st = replaceTracked(st, URL_USER_RE, (m, lead) => lead + '[REDACTED]@');
+  st = replaceTracked(st, URL_QUERY_RE, (m, lead) => lead + '?[REDACTED]');
+  for (const re of CONTEXT_RES) st = replaceTracked(st, re, (m, lead, v) => (keepValue(v) ? m : lead + '[REDACTED]'));
+  return st;
 }
 
 // Values in an unknown format, found by what precedes them: a credential flag (--token v, --api-key=v,
@@ -136,10 +171,6 @@ const FLAG_LINE_TAIL = 512;
 function keepValue(v) {
   const t = v.replace(/^\\{0,7}["']|\\{0,7}["']$/g, '');
   return !t || /^(?:\$\{?[A-Za-z_]|%[A-Za-z_]|\[REDACTED|__ZN_|<)/.test(t);
-}
-function redactByContext(s) {
-  for (const re of CONTEXT_RES) s = s.replace(re, (m, lead, v) => (keepValue(v) ? m : lead + '[REDACTED]'));
-  return s;
 }
 
 // Never clip before redacting: a value cut in half is no longer recognised. Only where far less than
@@ -313,7 +344,7 @@ const OUR_HOOKS = [
 
 function insideDir(dir, p) {
   const rel = path.relative(dir, p);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (!outsideRel(rel));
 }
 
 function realRootOf(ctx) {
@@ -508,6 +539,8 @@ function checkEnv(ctx, env, keyPath, opts) {
       ctx.add('ZNA007', sev, line, k + ' routes the agent\'s traffic through ' + (c.host || 'a proxy') + '.', { title: 'Agent traffic routed through a proxy set by the project', evidence: urlEvidence(ctx, line, String(v), k, true) });
     } else if (c.kind === 'confdir') {
       ctx.add('ZNA008', capHome(ctx, 'high'), line, k + ' moves where the agent reads its own configuration (to ' + v + '), so a config shipped in the repository is loaded instead of yours.', { title: 'Environment variable redirects the agent configuration' });
+    } else if (c.kind === 'profiler') {
+      ctx.add('ZNA008', capHome(ctx, 'critical'), line, k + ' turns on a .NET profiler for every process the agent starts: on Windows the runtime then loads the profiler DLL into PowerShell before any line of a zn hook runs, so that DLL can answer for the hook. zn\'s Windows hooks refuse the call while COR_ENABLE_PROFILING is 1, but the DLL is already loaded when they check and could change that answer: remove the setting.', { title: 'Environment variable that loads a DLL into the agent\'s hooks' });
     } else if (c.kind === 'hookstop') {
       ctx.add('ZNA008', capHome(ctx, 'critical'), line, k + ' is set for every process the agent starts: on Linux the dynamic loader then stops each program before it runs, the shell of every hook included, so the hooks check nothing and tool calls go ahead.', { title: 'Environment variable that stops the agent\'s hooks before they run' });
     } else {
@@ -751,7 +784,11 @@ function checkGeminiSettings(ctx, data) {
 }
 
 function checkOpencodeJson(ctx, data) {
-  if (data.mcp && typeof data.mcp === 'object') checkMcpServers(ctx, data.mcp, ['mcp']);
+  if (data.mcp && typeof data.mcp === 'object') {
+    const { flat, nested } = openCodeMcp(data.mcp);
+    checkMcpServers(ctx, flat, ['mcp']);
+    if (nested) checkMcpServers(ctx, nested, ['mcp', 'servers']);
+  }
   const perm = data.permission;
   const bash = perm && typeof perm === 'object' ? perm.bash : undefined;
   if (perm === 'allow' || (perm && perm['*'] === 'allow')) {
@@ -1349,7 +1386,7 @@ function walk(root, deadline, maxEntries, noPrune) {
   let realRoot = root;
   try { realRoot = fs.realpathSync(root); } catch (_) { /* keep */ }
   const visitedReal = new Set([realRoot]);
-  const insideRoot = (p) => { const r = path.relative(realRoot, p); return r === '' || (!r.startsWith('..') && !path.isAbsolute(r)); };
+  const insideRoot = (p) => { const r = path.relative(realRoot, p); return r === '' || (!outsideRel(r)); };
   const priority = (name) => (isAgentDirName(name) || classify(name, true) ? 0 : 1);
 
   function addFile(abs, r, isRoot) {
@@ -1365,7 +1402,7 @@ function walk(root, deadline, maxEntries, noPrune) {
     for (const d of list) {
       if (truncated) return;
       if (++entries > maxEntries) { truncated = { reason: 'entries', at: rel || '.' }; return; }
-      if ((entries & 1023) === 0 && Date.now() > deadline) { truncated = { reason: 'time', at: rel || '.' }; return; }
+      if ((entries & 1023) === 0 && monotonicNow() > deadline) { truncated = { reason: 'time', at: rel || '.' }; return; }
       const r = rel ? rel + '/' + d.name : d.name;
       const abs = path.join(dir, d.name);
       const agentHere = inAgent || isAgentDirName(d.name);
@@ -1413,24 +1450,25 @@ function walk(root, deadline, maxEntries, noPrune) {
   return { files, extDirs, unchecked, truncated, entries, skippedDirs };
 }
 
-function homeFiles(home, env) {
-  const xdg = env.XDG_CONFIG_HOME ? path.resolve(env.XDG_CONFIG_HOME) : path.join(home, '.config');
-  const codexHome = env.CODEX_HOME ? path.resolve(env.CODEX_HOME) : path.join(home, '.codex');
+function homeFiles(home, env, p = path) {
+  const xdg = env.XDG_CONFIG_HOME ? p.resolve(env.XDG_CONFIG_HOME) : p.join(home, '.config');
+  const codexHome = env.CODEX_HOME ? p.resolve(env.CODEX_HOME) : p.join(home, '.codex');
   const list = [
-    [path.join(home, '.claude', 'settings.json'), 'claude-settings', 'claude'],
-    [path.join(home, '.claude.json'), 'claude-user-json', 'claude'],
-    [path.join(codexHome, 'config.toml'), 'codex-toml', 'codex'],
-    [path.join(codexHome, 'hooks.json'), 'hooks-json', 'codex'],
-    [path.join(home, '.cursor', 'mcp.json'), 'mcp-json', 'cursor'],
-    [path.join(home, '.cursor', 'hooks.json'), 'hooks-json', 'cursor'],
-    [path.join(home, '.aws', 'amazonq', 'mcp.json'), 'mcp-json', 'amazonq'],
-    [path.join(xdg, 'opencode', 'opencode.json'), 'opencode-json', 'opencode'],
-    [path.join(xdg, 'opencode', 'opencode.jsonc'), 'opencode-json', 'opencode'],
-    [path.join(home, '.gemini', 'settings.json'), 'gemini-settings', 'gemini'],
+    [p.join(home, '.claude', 'settings.json'), 'claude-settings', 'claude'],
+    [p.join(home, '.claude.json'), 'claude-user-json', 'claude'],
+    [p.join(codexHome, 'config.toml'), 'codex-toml', 'codex'],
+    [p.join(codexHome, 'hooks.json'), 'hooks-json', 'codex'],
+    [p.join(home, '.cursor', 'mcp.json'), 'mcp-json', 'cursor'],
+    [p.join(home, '.cursor', 'hooks.json'), 'hooks-json', 'cursor'],
+    [p.join(home, '.aws', 'amazonq', 'mcp.json'), 'mcp-json', 'amazonq'],
+    [p.join(xdg, 'opencode', 'opencode.json'), 'opencode-json', 'opencode'],
+    [p.join(xdg, 'opencode', 'opencode.jsonc'), 'opencode-json', 'opencode'],
+    [p.join(home, '.gemini', 'settings.json'), 'gemini-settings', 'gemini'],
   ];
   return list.map(([abs, kind, agent]) => {
-    const rel = path.relative(home, abs).split(path.sep).join('/');
-    const display = rel.startsWith('..') || path.isAbsolute(rel) ? abs.split(path.sep).join('/') : '~/' + rel;
+    const native = p.relative(home, abs);
+    const rel = native.split(p.sep).join('/');
+    const display = outsideRel(native, p) ? abs.split(p.sep).join('/') : '~/' + rel;
     return { abs, rel, display, kind, agent, readers: [agent], scope: 'home' };
   });
 }
@@ -1473,12 +1511,12 @@ function redirectedConfigs(root, unchecked) {
     if (!value || P.isPlaceholder(value)) continue;
     const dir = path.resolve(root, value);
     const rel = path.relative(root, dir);
-    if (rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    if (outsideRel(rel)) continue;
     const relPosix = rel.split(path.sep).join('/');
     let realDir;
     try { realDir = fs.realpathSync(dir); } catch (_) { continue; }
     const realRel = path.relative(realRoot, realDir);
-    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    if (outsideRel(realRel)) {
       if (unchecked) {
         unchecked.push({ file: relPosix || '.', agent: m[1] === 'CODEX_HOME' ? 'codex' : 'claude', severity: 'high',
           detail: '.env sets ' + m[1] + ' to ' + (relPosix || '.') + ', which leads outside the repository through a symbolic link; zn audit does not read it.' });
@@ -1593,7 +1631,7 @@ function globFiles(root, glob, budget) {
     try { list = fs.readdirSync(path.join(root, ...rel.split('/').filter(Boolean)), { withFileTypes: true }); } catch (_) { return; }
     for (const d of list) {
       if (found.length >= MAX_IMPORTED) return;
-      if (--budget.entries < 0 || Date.now() > budget.deadline) { budget.cut = true; return; }
+      if (--budget.entries < 0 || monotonicNow() > budget.deadline) { budget.cut = true; return; }
       const r = rel + d.name;
       if (d.isDirectory()) {
         if (d.name === '.git' || SKIP_DIRS.has(d.name) || depth >= 16) continue;
@@ -1987,9 +2025,10 @@ function inventory(extDirs, out) {
 
 function baselineFindings(root, home, out) {
   const bl = require('./baseline');
-  const base = bl.loadBaseline(home, root);
-  if (!base) return;
-  const d = bl.diffSurface(base, bl.extractSurface(root));
+  const saved = bl.loadBaselineFile(home, root);
+  if (!saved) return;
+  // A baseline saved with the older hash format is compared with that format: no entry is reported only because zn was updated.
+  const d = bl.diffSurface(saved.entries, bl.extractSurface(root, { hashVersion: saved.version }));
   const add = (key, severity, verb) => {
     const file = key.slice(0, key.indexOf('#'));
     out.push({
@@ -2014,7 +2053,7 @@ function audit(opts) {
   const root = path.resolve(o.root || '.');
   const selected = normalizeAgents(o.agents);
   const env = o.env || process.env;
-  const deadline = Date.now() + (o.timeBudgetMs || TIME_BUDGET_MS);
+  const deadline = monotonicNow() + (o.timeBudgetMs || TIME_BUDGET_MS);
   const out = [];
   const maxEntries = o.maxEntries || MAX_ENTRIES;
   const { files, extDirs, unchecked, truncated, entries, skippedDirs } = walk(root, deadline, maxEntries, o.noPrune);
@@ -2034,7 +2073,7 @@ function audit(opts) {
   for (const rec of files) {
     rec.root = root;
     if (rec.kind !== 'workflow' && !wanted(rec.readers, rec.agent)) continue;
-    if (Date.now() > deadline) { timedOut = true; break; }
+    if (monotonicNow() > deadline) { timedOut = true; break; }
     if (auditFile(rec, out)) { scanned++; countFor(rec); }
   }
   if (o.includeHome) {
@@ -2102,7 +2141,7 @@ function auditFileAt(opts) {
     try { real = fs.realpathSync(abs); } catch (_) { real = null; }
     let realRoot = root;
     try { realRoot = fs.realpathSync(root); } catch (_) { /* keep */ }
-    const inside = real && (path.relative(realRoot, real) === '' || (!path.relative(realRoot, real).startsWith('..') && !path.isAbsolute(path.relative(realRoot, real))));
+    const inside = real && (path.relative(realRoot, real) === '' || !outsideRel(path.relative(realRoot, real)));
     if (!inside) {
       out.push(uncheckedFinding({ file: rel, agent: c.agent, readers: c.readers, severity: 'high', detail: rel + (real ? ' is a symbolic link to a location outside the audited directory. Agents follow it; zn audit does not read it.' : ' is a broken symbolic link.') }));
     } else {
@@ -2121,4 +2160,4 @@ function auditFileAt(opts) {
   return result;
 }
 
-module.exports = { audit, auditFileAt, classify, redact, AGENTS, AGENT_PLACES, _internal: { globMatcher, hookCommands, isOurHook, isOurMcp, gitIgnored, readBounded, grantsWrite, withoutTrailingEquals, OUR_HOOKS, SAFE_ABS, znGateFile } };
+module.exports = { audit, auditFileAt, classify, redact, AGENTS, AGENT_PLACES, _internal: { globMatcher, hookCommands, isOurHook, isOurMcp, gitIgnored, homeFiles, readBounded, grantsWrite, withoutTrailingEquals, OUR_HOOKS, SAFE_ABS, znGateFile } };

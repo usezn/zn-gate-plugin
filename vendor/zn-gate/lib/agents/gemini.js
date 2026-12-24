@@ -42,13 +42,13 @@
  */
 
 const fs = require('fs');
-const { askAsDeny, isPlainAsk } = require('./ask-deny');
+const { askAsDeny, isPlainAsk, askUserAlert, denyUserAlert } = require('./ask-deny');
 const { fileURLToPath } = require('url');
 const { MAX_NEST_DEPTH, MAX_NEST_NODES } = require('../nest-limits');
 const os = require('os');
 const path = require('path');
 const cfg = require('./config-file');
-const launcher = require('./launcher');
+const launcher = () => require('./launcher'); // only installing and removing hooks needs it
 const { whichSync } = require('../broker/markers');
 
 const id = 'gemini';
@@ -100,13 +100,16 @@ function pathsOf(args) {
   };
   const add = (v) => {
     if (typeof v !== 'string' || !v) return;
-    if (/^file:/i.test(v)) {
+    // A file: URI is decoded whole; one that also holds a list or line separator (file:///p/.env,notes.txt) is split as well, so a
+    // name in the list is checked on its own.
+    const uri = /^file:/i.test(v);
+    if (uri) {
       try { out.push(fileURLToPath(localFileUrl(v))); } catch (_) { bad = true; }
-      return;
+      if (!/[\r\n\u2028\u2029\u0085\t, ]/.test(v)) return;
     }
     // A long value is classified like any other (classifyPath reads long input); a value with line breaks (code, a message) is
     // not one file name: its trimmed whole and each line that starts like a path are checked (pathCandidatesOf).
-    if (v.length > MAX_PATH_LEN || /[\r\n]/.test(v)) { for (const x of require('./copilot').pathCandidatesOf(v)) addName(x); return; }
+    if (uri || v.length > MAX_PATH_LEN || /[\r\n\u2028\u2029\u0085\t, ]/.test(v)) { for (const x of require('./copilot').pathCandidatesOf(v, true, true)) if (!(uri && x === v)) addName(x); return; }
     out.push(v);
   };
   const keyOk = (k) => PATH_KEY_RE.test(k) && !NOT_PATH_KEY_RE.test(k);
@@ -149,7 +152,7 @@ function normalize(raw) {
     const tool = typeof mc.tool_name === 'string' && mc.tool_name ? mc.tool_name : mcp[2];
     const mp = pathsOf(args);
     const e = { ...ev, tool: 'mcp', mcp: { server, tool }, input: { args, paths: mp.paths, texts: [] } };
-    if (mp.bad) e.unreadable = 'zn: could not read a file address in this call, so zn cannot check it.';
+    if (mp.bad) e.unreadable = require('../messages').UNREADABLE_FILE_ADDRESS;
     return e;
   }
   if (SHELL_TOOLS.has(toolName)) {
@@ -166,14 +169,16 @@ function normalize(raw) {
   if (GREP_TOOLS.has(toolName)) {
     const dir = typeof args.dir_path === 'string' && args.dir_path ? args.dir_path : '';
     const e = { ...ev, tool: 'grep', input: { ...input, scanDir: dir ? path.resolve(base.cwd, dir) : base.cwd } };
-    if (bad) e.unreadable = 'zn: could not read a file address in this call, so zn cannot check it.';
+    if (bad) e.unreadable = require('../messages').UNREADABLE_FILE_ADDRESS;
     return e;
   }
   const kind = READ_TOOLS.has(toolName) || toolName === 'read_many_files' ? 'read' : WRITE_TOOLS.has(toolName) ? 'write' : null;
   if (kind) {
     const e = { ...ev, tool: kind, input };
-    if (bad) e.unreadable = 'zn: could not read a file address in this call, so zn cannot check it.';
+    if (kind === 'write') input.texts = require('./write-texts').writeTexts(args, ['content', 'Content', 'old_string', 'new_string']);
+    if (bad) e.unreadable = require('../messages').UNREADABLE_FILE_ADDRESS;
     else if (!paths.length) e.unreadable = 'zn: could not read the file this call uses, so zn cannot check it. Name the file explicitly.';
+    if (e.input.texts && e.input.texts.bad && !e.unreadable) e.unreadable = require('../messages').UNREADABLE_WRITE_TEXT;
     return e;
   }
   // Any other tool that names a file (a future tool, an extension) gets the read and write checks on every path.
@@ -182,7 +187,7 @@ function normalize(raw) {
   const all = [...new Set([...paths, ...loose.paths])];
   if (!NAMES_ONLY_TOOLS.has(toolName) && (all.length || bad || loose.bad)) {
     const e = { ...ev, tool: 'fileaccess', input: { ...input, path: all[0], paths: all } };
-    if (bad || loose.bad) e.unreadable = 'zn: could not read a file address in this call, so zn cannot check it.';
+    if (bad || loose.bad) e.unreadable = require('../messages').UNREADABLE_FILE_ADDRESS;
     return e;
   }
   return { ...ev, tool: toolName.toLowerCase(), input: { texts: [] } };
@@ -201,7 +206,12 @@ function deny(reason) {
 function respond(d) {
   const ev = d && d.event;
   if (!ev || ev.event !== 'pre_tool') return null;
-  if (d.decision === 'deny') return deny(d.message);
+  if (d.decision === 'deny') {
+    const out = deny(d.message);
+    const alert = denyUserAlert(d);
+    if (alert) out.systemMessage = alert; // the person sees the alert; the model reads only the reason
+    return out;
+  }
   if (ev.unreadable) return deny(ev.unreadable);
   if (d.updatedInput && d.kind === 'wrap') {
     return deny('zn: this command uses a stored secret. Run it through zn instead, exactly like this: zn run -- ' + ev.input.command +
@@ -209,7 +219,10 @@ function respond(d) {
   }
   // Gemini CLI hooks cannot ask: a question zn wanted to ask is a deny, not a silent pass.
   if (isPlainAsk(d)) {
-    return deny(askAsDeny('Gemini CLI', d) + (ev.tool === 'grep' ? ' For a search, naming a narrower path avoids the question.' : ''));
+    const out = deny(askAsDeny('Gemini CLI', d) + (ev.tool === 'grep' ? ' For a search, naming a narrower path avoids the question.' : ''));
+    const alert = askUserAlert(d);
+    if (alert) out.systemMessage = alert; // the person sees the alert; the model reads only the policy line
+    return out;
   }
   return null;
 }
@@ -251,19 +264,20 @@ function commandFor(opts = {}) {
   const scope = opts.scope || 'user';
   if (opts.command) return cfg.hookCommand(id, opts);
   // A project install runs `zn` from the PATH inside zn's start guard (launcher.projectShCommand / projectWindowsScript): a missing zn or Node.js blocks.
-  if (scope === 'project') return platform === 'win32' ? launcher.windowsScriptCommand(launcher.projectWindowsScript(id, 'BeforeTool')) : launcher.projectShCommand(id, 'BeforeTool');
+  if (scope === 'project') return platform === 'win32' ? launcher().windowsScriptCommand(launcher().projectWindowsScript(id, 'BeforeTool')) : launcher().projectShCommand(id, 'BeforeTool');
   const node = opts.nodePath || process.execPath;
   const runner = opts.runnerPath || cfg.runnerPath();
   if (platform === 'win32') {
-    const script = launcher.windowsScript(id, 'BeforeTool', node, runner);
-    return script ? launcher.windowsScriptCommand(script) : cfg.hookCommandWindows(id, opts);
+    const script = launcher().windowsScript(id, 'BeforeTool', node, runner);
+    return script ? launcher().windowsScriptCommand(script) : cfg.hookCommandWindows(id, opts);
   }
-  return launcher.launcherCommand(launcher.writeLauncher(id, node, runner, { ...opts, deadlineS: launcher.launcherDeadlineS(HOOK_TIMEOUT_MS / 1000), deadlineSoft: true }), 'BeforeTool', platform);
+  return launcher().launcherCommand(launcher().writeLauncher(id, node, runner, { ...opts, deadlineS: launcher().launcherDeadlineS(HOOK_TIMEOUT_MS / 1000), deadlineSoft: true }), 'BeforeTool', platform);
 }
 
 function install(opts = {}) {
   const scope = opts.scope || 'user';
   const file = settingsFile(opts);
+  cfg.assertProjectPath(file, opts, 'install', id);
   const data = cfg.readJson(file);
   const hooks = cfg.hooksOf(data, file);
   if (hooks.BeforeTool !== undefined && !Array.isArray(hooks.BeforeTool)) {
@@ -289,6 +303,7 @@ function install(opts = {}) {
 
 function uninstall(opts = {}) {
   const file = settingsFile(opts);
+  cfg.assertProjectPath(file, opts, 'uninstall', id);
   const report = { settings: file, backup: null, removed: 0, warnings: [] };
   if (!fs.existsSync(file)) return report;
   const data = cfg.readJson(file);
@@ -306,7 +321,7 @@ function uninstall(opts = {}) {
   // The launcher (see commandFor) is shared by every config of this machine: one uninstall leaves it in place,
   // only the machine-wide uninstall (opts.removeLauncher) deletes it.
   if ((opts.scope || 'user') !== 'project' && opts.removeLauncher === true) {
-    try { fs.unlinkSync(launcher.launcherFile(id, opts)); } catch (_) { /* none */ }
+    try { fs.unlinkSync(launcher().launcherFile(id, opts)); } catch (_) { /* none */ }
   }
   return report;
 }

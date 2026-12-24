@@ -7,6 +7,7 @@
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { writeFileAtomic } = require('../broker/files');
 const { shQuote, portablePath, windowsCommand, windowsCommandScript } = require('../shell-quote');
@@ -89,14 +90,87 @@ function hooksOf(data, file) {
 function backup(file) {
   if (!fs.existsSync(file)) return null;
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '');
-  const dest = file + '.bak-zn-' + stamp;
-  fs.copyFileSync(file, dest);
-  return dest;
+  // A backup never replaces another one: the first keeps the plain name, later ones in the same second get -2, -3, ...
+  for (let n = 1; ; n++) {
+    const dest = file + '.bak-zn-' + stamp + (n === 1 ? '' : '-' + n);
+    try {
+      fs.copyFileSync(file, dest, fs.constants.COPYFILE_EXCL);
+      return dest;
+    } catch (e) {
+      if (e && e.code === 'EEXIST' && n < 1000) continue;
+      throw e;
+    }
+  }
 }
 
 /** Where the config really lives: an existing symlink is followed, so the link itself stays as it is. */
 function realFile(file) {
   try { return fs.realpathSync(file); } catch (_) { return file; }
+}
+
+/**
+ * Project scope only: refuses (code ZN_USAGE) a config path a repository could point elsewhere, before anything is
+ * read, backed up or written. A link, a hard-linked file, a linked folder on the path, or a path that leaves the
+ * project is refused (see lib/project-file.js). User scope is left as it is.
+ */
+function assertProjectPath(file, opts = {}, action, agentId) {
+  if ((opts.scope || 'user') !== 'project') return;
+  const what = action && agentId ? require('../zn-command').znCommand('hooks ' + action + ' ' + agentId + ' --project', { env: opts.env }) : null;
+  require('../project-file').assertProjectFile(file, path.resolve(opts.projectDir || process.cwd()), what);
+}
+
+/*
+ * What an install created, so the uninstall can put the machine back as it found it: the folders that did not exist
+ * and whether the config file itself did not. The note lives in zn's own folder (one small file per config file) and
+ * goes away with the last thing it names. An uninstall removes only what the note names, and only when it is empty.
+ */
+function createdNoteFile(file, opts = {}) {
+  const env = opts.env || process.env;
+  const base = env.ZN_HOME ? path.resolve(env.ZN_HOME) : path.join(opts.home || os.homedir(), '.zn');
+  const key = require('crypto').createHash('sha256').update(path.resolve(file)).digest('hex').slice(0, 24);
+  return path.join(base, 'created', key + '.json');
+}
+
+/** What is missing before an install writes `file`: { dirs: folders to create (outermost first), file: true when the file is new }. */
+function creationPlan(file) {
+  const dirs = [];
+  for (let d = path.dirname(path.resolve(file)); !fs.existsSync(d); d = path.dirname(d)) dirs.unshift(d);
+  return { dirs, file: !fs.existsSync(file) };
+}
+
+function readCreated(file, opts = {}) {
+  try {
+    const n = JSON.parse(fs.readFileSync(createdNoteFile(file, opts), 'utf8'));
+    return n && Array.isArray(n.dirs) ? { dirs: n.dirs.filter((x) => typeof x === 'string'), file: n.file === true } : null;
+  } catch (_) { return null; }
+}
+
+/** Keeps the plan of an install that just wrote `file`, joined with the note of an earlier install of the same file. */
+function saveCreated(file, opts, plan) {
+  const old = readCreated(file, opts);
+  const dirs = [...new Set([...(old ? old.dirs : []), ...plan.dirs])];
+  const made = (old && old.file) || plan.file;
+  if (!dirs.length && !made) return;
+  try {
+    const note = createdNoteFile(file, opts);
+    fs.mkdirSync(path.dirname(note), { recursive: true });
+    writeFileAtomic(note, JSON.stringify({ file: made, dirs }) + '\n', 0o600);
+  } catch (_) { /* the note only helps tidy up: an install is not refused for it */ }
+}
+
+/**
+ * After an uninstall: removes the folders the install created when they are empty now (innermost first), and the note
+ * once the file is gone. A folder that holds anything, or that existed before, stays.
+ */
+function finishCreated(file, opts = {}) {
+  const n = readCreated(file, opts);
+  if (!n || fs.existsSync(file)) return;
+  for (const d of [...n.dirs].reverse()) {
+    try { fs.rmdirSync(d); } catch (_) { /* not empty or not there: it stays */ }
+  }
+  const note = createdNoteFile(file, opts);
+  try { fs.unlinkSync(note); } catch (_) { /* none */ }
+  try { fs.rmdirSync(path.dirname(note)); } catch (_) { /* other notes */ }
 }
 
 function writeJson(file, data) {
@@ -156,4 +230,4 @@ function isOurs(command, agentId) {
   return script !== null && re.test(script);
 }
 
-module.exports = { readJson, parseJson, stringifyJson, formatJson, detectStyle, hooksOf, backup, writeJson, quoteArg, runnerPath, hookCommand, hookCommandWindows, isOurs };
+module.exports = { readJson, parseJson, stringifyJson, formatJson, detectStyle, hooksOf, backup, writeJson, creationPlan, readCreated, saveCreated, finishCreated, assertProjectPath, quoteArg, runnerPath, hookCommand, hookCommandWindows, isOurs };
