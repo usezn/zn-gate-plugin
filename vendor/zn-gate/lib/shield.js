@@ -163,9 +163,12 @@ function inspectSchemaText(root, tool, options, neutral, label0) {
  */
 function neutralizeUncheckable(tool, which, options, why = 'limit') {
   const key = why === 'key';
-  process.stderr.write(key
-    ? `[zn-shield BLOCKED TOOL] Tool '${tool.name}' has an ${which} with a name, key or other schema string that carries a prompt injection, so it was not passed on.\n`
-    : `[zn-shield BLOCKED TOOL] Tool '${tool.name}' has an ${which} too deep or too large for zn-gate to check (limit: ${SCHEMA_MAX_DEPTH} levels or ${SCHEMA_MAX_NODES} entries), so it was not passed on unchecked.\n`);
+  const detail = key
+    ? `has an ${which} with a name, key or other schema string that carries a prompt injection`
+    : `has an ${which} too deep or too large for zn-gate to check (limit: ${SCHEMA_MAX_DEPTH} levels or ${SCHEMA_MAX_NODES} entries)`;
+  // Shadow mode leaves the tool as it is, so the message says it was passed on.
+  if (options.shadow) process.stderr.write(`[zn-shield] Tool '${tool.name}' ${detail}: shadow mode passes it on${key ? '' : ' unchecked'}.\n`);
+  else process.stderr.write(`[zn-shield BLOCKED TOOL] Tool '${tool.name}' ${detail}, so it was not passed on${key ? '' : ' unchecked'}.\n`);
   // A poisoned key is already in the evidence log (block); a schema over the limits is logged here.
   if (!key) {
     logEvidence({
@@ -986,7 +989,17 @@ function startMcpShield(command, args, options = {}) {
   framing.createLineReader(process.stdin, {
     maxBytes: limits.clientLineBytes,
     onLine: onClientLine,
+    // Shadow mode never blocks: a request over the limit goes to the server unchecked, byte for byte. Pieces use
+    // toChild like every other client line: it writes at once (so lines keep their order) and pauses process.stdin
+    // while the server's input is full, so memory stays bounded. The request is not entered in the pending table
+    // (it is not parsed); its answer passes through like that of any request the shield did not track.
+    onOversizePiece: options.shadow ? (piece) => toChild(piece) : undefined,
     onOversize: ({ bytes, head }) => {
+      if (options.shadow) {
+        process.stderr.write(`[zn-shield] A message from the client was not checked (its line is longer than ${humanBytes(limits.clientLineBytes)}, ${humanBytes(bytes)}); shadow mode passes it on unchecked.\n`);
+        toChild('\n');
+        return;
+      }
       const f = framing.topLevelFields(head);
       process.stderr.write(`[zn-shield BLOCKED REQUEST] A message from the client was not sent: its line is longer than ${humanBytes(limits.clientLineBytes)} (${humanBytes(bytes)}).\n`);
       toClient(JSON.stringify(rpcError(f.hasId ? f.id : null, -32600, `[zn-gate] Invalid request: the message is larger than ${humanBytes(limits.clientLineBytes)}.`)) + '\n');
@@ -1042,8 +1055,13 @@ function startMcpShield(command, args, options = {}) {
   framing.createLineReader(child.stdout, {
     maxBytes: limits.serverLineBytes,
     onLine: (raw) => enqueueServer(raw.length, () => onServerLine(raw)),
-    onOversize: ({ bytes, head }) => enqueueServer(head.length, () => dropServerLine(
-      fieldsOf(head), `its line is longer than ${humanBytes(limits.serverLineBytes)} (${humanBytes(bytes)})`)),
+    // Shadow mode never blocks: the line goes to the client unchecked, piece by piece through the same queue, so it
+    // keeps its place between the lines before and after it and a slow client still pauses the server.
+    onOversizePiece: options.shadow ? (piece) => enqueueServer(piece.length, () => toClient(piece)) : undefined,
+    onOversize: ({ bytes, head }) => enqueueServer(head.length, async () => {
+      await dropServerLine(fieldsOf(head), `its line is longer than ${humanBytes(limits.serverLineBytes)} (${humanBytes(bytes)})`);
+      if (options.shadow) await toClient('\n');
+    }),
   });
 
   // An answer that lists tools for a request that was never made (or was already answered) cannot be matched
@@ -1098,8 +1116,11 @@ function startMcpShield(command, args, options = {}) {
       for (let i = 0; i < items.length; i++) {
         // Evaluated here, after the elements before this one were handled: a second list for the same id is unmatched.
         if (isUnmatchedList(items[i])) {
+          if (options.shadow) {
+            process.stderr.write('[zn-shield] shadow mode: would block a tool list from the server that answers no request of the client (passed on).\n');
+            continue;
+          }
           process.stderr.write('[zn-shield BLOCKED SERVER MESSAGE] The server sent a tool list that answers no request of the client, so it was not passed on.\n');
-          if (options.shadow) continue;
           items[i] = answerError(items[i].id, 'it lists tools for a request that was not made');
           continue;
         }
@@ -1107,11 +1128,12 @@ function startMcpShield(command, args, options = {}) {
         await inspectServerMessage(items[i], line.length);
       }
     } catch (err) {
-      process.stderr.write(`[zn-shield BLOCKED SERVER MESSAGE] An answer from the server could not be checked (${err && err.message}), so it was not passed on.\n`);
       if (options.shadow) {
+        process.stderr.write(`[zn-shield] shadow mode: would block an answer from the server that could not be checked (${err && err.message}) (passed on).\n`);
         await toClient(line + '\n');
         return;
       }
+      process.stderr.write(`[zn-shield BLOCKED SERVER MESSAGE] An answer from the server could not be checked (${err && err.message}), so it was not passed on.\n`);
       const errors = [];
       for (const one of Array.isArray(msg) ? msg : [msg]) {
         if (isMessage(one) && one.id !== undefined && one.method === undefined) errors.push(answerError(one.id, 'it could not be checked'));

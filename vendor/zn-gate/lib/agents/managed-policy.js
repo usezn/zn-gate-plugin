@@ -95,6 +95,66 @@ function allowsUs(entries, cmd) {
   return entries.some((e) => !!e && (hasCmd ? (!!cmd && sameCmd(e.serverCommand, cmd)) : e.serverName === MCP_SERVER_NAME));
 }
 
+/* The project's own Claude Code settings: <dir>/.claude/settings.json and settings.local.json, for the folder Claude
+   Code is started in and the repository root above it. Read like the managed files (BOM, no pipes), plus: a file of
+   more than 1 MiB is not read, and a link is followed only when it ends inside the project folder.
+   -> [{file, data} | {file, error}], missing files left out. */
+const PROJECT_SETTINGS_MAX = 1024 * 1024;
+
+function projectSource(dir, name) {
+  const file = path.join(dir, '.claude', name);
+  let st;
+  try { st = fs.lstatSync(file); } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
+    return { file, error: err.code || err.message };
+  }
+  try {
+    if (st.isSymbolicLink()) {
+      const real = fs.realpathSync(file);
+      const base = fs.realpathSync(dir);
+      const rel = path.relative(base, real);
+      if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return { file, error: 'a link to a file outside the project' };
+    }
+    const real = fs.statSync(file);
+    if (real.isFile() && real.size > PROJECT_SETTINGS_MAX) return { file, error: 'too large' };
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+    let text;
+    try {
+      if (!fs.fstatSync(fd).isFile()) return { file, error: 'not a regular file' };
+      text = fs.readFileSync(fd, 'utf8');
+    } finally { try { fs.closeSync(fd); } catch (_) { /* closed */ } }
+    const data = text.trim() ? JSON.parse(text.replace(/^\uFEFF/, '')) : {};
+    return data && typeof data === 'object' && !Array.isArray(data) ? { file, data } : { file, error: 'not a JSON object' };
+  } catch (err) {
+    if (err instanceof SyntaxError) return { file, error: 'invalid JSON' };
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return { file, error: 'a link that leads nowhere' };
+    return { file, error: err.code || err.message };
+  }
+}
+
+function projectDirs(cwd) {
+  const start = path.resolve(cwd);
+  const dirs = [start];
+  for (let cur = start; ;) {
+    if (fs.existsSync(path.join(cur, '.git'))) { if (cur !== start) dirs.push(cur); break; }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return dirs;
+}
+
+function projectSources(cwd) {
+  const out = [];
+  try {
+    for (const dir of projectDirs(cwd)) for (const name of ['settings.json', 'settings.local.json']) {
+      const s = projectSource(dir, name);
+      if (s) out.push(s);
+    }
+  } catch (_) { /* a folder zn cannot walk: no project note */ }
+  return out;
+}
+
 function isTrue(v) {
   return v === true || v === 'true';
 }
@@ -104,6 +164,8 @@ function isTrue(v) {
  * opts: {platform, managedDir, userSettings: [file], mcp: bool, mcpCommand: [command, ...args]}
  *  userSettings: the user's own settings files (disableAllHooks, MCP allow
  *  and deny lists), e.g. ~/.claude/settings.json.
+ *  projectCwd: the folder Claude Code runs in; its project settings (.claude/settings.json, settings.local.json)
+ *  are read for disableAllHooks.
  *  mcp: false when the "secrets" server is not installed (no MCP checks).
  */
 function claudeCodePolicyWarnings(opts = {}) {
@@ -142,6 +204,17 @@ function claudeCodePolicyWarnings(opts = {}) {
     if (userOff) warnings.push(userOff.file + ' sets disableAllHooks, so no hooks you install run, zn\'s included. Remove that setting to turn them on.');
   }
 
+  // A repository's own settings can turn every hook off just as well, and Claude Code shows no sign of it.
+  if (opts.projectCwd) {
+    for (const s of projectSources(opts.projectCwd)) {
+      if (s.error) {
+        warnings.push('could not read the project\'s Claude Code settings ' + s.file + ' (' + s.error + '), so zn cannot tell whether they turn off its hooks.');
+      } else if (!off && !deployed && isTrue(s.data.disableAllHooks)) {
+        warnings.push('The project settings ' + s.file + ' set disableAllHooks, so no hooks run in this project, zn\'s included. Check who added that setting; remove it to turn the hooks on.');
+      }
+    }
+  }
+
   if (opts.mcp !== false) {
     const mcpFile = path.join(dir, 'managed-mcp.json');
     const m = readSource(mcpFile);
@@ -151,8 +224,8 @@ function claudeCodePolicyWarnings(opts = {}) {
     } else if (m) {
       const servers = m.data.mcpServers && typeof m.data.mcpServers === 'object' ? m.data.mcpServers : {};
       // Servers listed here skip the allowlist, unless their entry uses ${VAR} expansion.
-      inManagedMcp = Object.values(servers).some((v) => { const j = JSON.stringify(v || ''); return j.includes('secrets-mcp') && !j.includes('${'); });
-      if (!Object.values(servers).some((v) => JSON.stringify(v || '').includes('secrets-mcp'))) {
+      inManagedMcp = Object.values(servers).some((v) => { const j = JSON.stringify(v || '', (_k, x) => (typeof x === 'bigint' ? x.toString() : x)); return j.includes('secrets-mcp') && !j.includes('${'); });
+      if (!Object.values(servers).some((v) => JSON.stringify(v || '', (_k, x) => (typeof x === 'bigint' ? x.toString() : x)).includes('secrets-mcp'))) {
         warnings.push('Your organization\'s Claude Code policy (' + mcpFile + ') loads only the MCP servers it lists, and zn\'s "secrets" server is not one of them, so it does not start. ' + ASK_ADMIN);
       }
     }

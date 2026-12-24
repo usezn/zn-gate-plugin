@@ -7,13 +7,14 @@
  *  - https://zcode.z.ai/en/docs/hooks (the official documentation: events, input and output schemas, config file)
  *  - zn's own automated tests (no ZCode binary is used; see the facts block below)
  *
- *  Config: ~/.zcode/cli/config.json (user). Hooks there only run when hooks.enabled is true (off by default):
+ *  Config: ~/.zcode/cli/config.json (user). Hooks there only run when hooks.enabled is true (the documentation does not state the default):
  *    { "hooks": { "enabled": true, "events": { "<Event>": [ { "matcher": "<name list or regex>",
  *        "hooks": [ { "type": "process", "command": "<file>", "args": ["..."], "timeoutMs": <ms> } ] } ] } } }
  *  "process" runs the file with the arguments directly (no shell); "command" hands a string to the shell.
  *  zn writes only the keys above (the documentation says unknown fields in a hook answer are ignored; it does not say how
- *  the config file treats an unknown key). Project hooks (<project>/.zcode/config.json, zcode.json) are
- *  ignored as a whole by the current version, so there is no project install here. Hooks read when a session
+ *  the config file treats an unknown key). Project hooks (<project>/.zcode/config.json, zcode.json): the
+ *  documentation (zcode.z.ai/en/docs/hooks, read 2026-12-17) says they run only after the user clicks Trust; not tested by us
+ *  (last tested on 3.16.3, latest is 4.2.1). zn installs in the user file only, so there is no project install here. Hooks read when a session
  *  starts: a running session does not see a change.
  *
  *  stdin (one JSON line) carries both ZCode's camelCase fields and Claude Code's snake_case aliases:
@@ -47,7 +48,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const cfg = require('./config-file');
-const launcher = require('./launcher');
+const launcher = () => require('./launcher'); // only installing and removing hooks needs it
 const { whichSync } = require('../broker/markers');
 const { shQuote, portablePath } = require('../shell-quote');
 const { writeFileAtomic } = require('../broker/files');
@@ -235,7 +236,7 @@ function normalize(raw) {
     // Only an exact tool of zn's server counts (a server named secrets_ or secrets__x parses as server secrets).
     const ours = require('../broker/secrets-tools').isSecretsToolName(mcp[2]) ? znMcpServerIsOurs(mcp[1]) : null;
     const e = { ...ev, tool: 'mcp', mcp: { server: mcp[1], tool: mcp[2], ...(ours ? { ours } : {}) }, input: { args: rawInput === undefined || rawInput === null ? {} : rawInput, paths: mp.paths, texts: [] } };
-    if (mp.bad) e.unreadable = 'zn: could not read a file address in this call, so zn cannot check it.';
+    if (mp.bad) e.unreadable = require('../messages').UNREADABLE_FILE_ADDRESS;
     return e;
   }
   if (SHELL_TOOLS.has(toolName)) {
@@ -265,8 +266,9 @@ function normalize(raw) {
   const file = firstString(args, FILE_KEYS);
   const kind = READ_TOOLS.has(toolName) ? 'read' : WRITE_TOOLS.has(toolName) ? 'write' : EDIT_TOOLS.has(toolName) ? 'edit' : null;
   if (kind) {
-    const e = { ...ev, tool: kind, input: { path: file, paths: file ? [file] : [], texts: [] } };
+    const e = { ...ev, tool: kind, input: { path: file, paths: file ? [file] : [], texts: kind === 'read' ? [] : require('./write-texts').writeTexts(args, ['content', 'old_string', 'new_string']) } };
     if (!file) e.unreadable = 'zn: could not read the file this call uses, so zn cannot check it. Name the file explicitly.';
+    if (e.input.texts && e.input.texts.bad && !e.unreadable) e.unreadable = require('../messages').UNREADABLE_WRITE_TEXT;
     return e;
   }
   // Any other tool (one zn does not know): commands and files in its nested arguments, within bounds, get the shell,
@@ -284,12 +286,12 @@ function normalize(raw) {
   if (scanned && scanned.command !== undefined) {
     // The command is judged as a shell line, and the files the call also names keep their read and write checks.
     const e = { ...ev, tool: 'bash', input: { command: scanned.command, alsoPaths: NAMES_ONLY_TOOLS.has(toolName) ? [] : paths, texts: [] } };
-    if (bad && !NAMES_ONLY_TOOLS.has(toolName)) e.unreadable = 'zn: could not read a file address in this call, so zn cannot check it.';
+    if (bad && !NAMES_ONLY_TOOLS.has(toolName)) e.unreadable = require('../messages').UNREADABLE_FILE_ADDRESS;
     return e;
   }
   if (!NAMES_ONLY_TOOLS.has(toolName) && (paths.length || bad)) {
     const e = { ...ev, tool: 'fileaccess', input: { path: paths[0], paths, texts: [] } };
-    if (bad) e.unreadable = 'zn: could not read a file address in this call, so zn cannot check it.';
+    if (bad) e.unreadable = require('../messages').UNREADABLE_FILE_ADDRESS;
     return e;
   }
   return { ...ev, tool: toolName.toLowerCase(), input: { texts: [] } };
@@ -402,13 +404,13 @@ function handlerFor(opts = {}, notes = []) {
   const runner = opts.runnerPath || cfg.runnerPath();
   if (platform === 'win32') {
     return (event) => {
-      const script = launcher.windowsScript(id, event, node, runner, { deadlineS: opts.deadlineS || LAUNCHER_DEADLINE_S });
+      const script = launcher().windowsScript(id, event, node, runner, { deadlineS: opts.deadlineS || LAUNCHER_DEADLINE_S });
       if (!script) return { type: 'command', command: cfg.hookCommandWindows(id, opts), ...base };
-      const [file, ...args] = launcher.windowsScriptCommand(script).split(' ');
+      const [file, ...args] = launcher().windowsScriptCommand(script).split(' ');
       return { type: 'process', command: file, args, ...base };
     };
   }
-  const file = launcher.writeLauncher(id, node, runner, { ...opts, deadlineS: LAUNCHER_DEADLINE_S });
+  const file = launcher().writeLauncher(id, node, runner, { ...opts, deadlineS: LAUNCHER_DEADLINE_S });
   // Linux: the static launcher first (see static-launcher.js), which starts the launcher script with no loader variable left.
   const sl = require('./static-launcher');
   const st = sl.useStatic(opts, notes, id);
@@ -509,7 +511,7 @@ function userHookNames(events) {
 
 function install(opts = {}) {
   if ((opts.scope || 'user') === 'project') {
-    throw new Error('ZCode ignores the hooks of a project (it only runs the ones in ~/.zcode/cli/config.json), so there is no project install. Run `zn hooks install zcode` without --project.');
+    throw new Error('zn installs ZCode hooks only in ~/.zcode/cli/config.json (hooks of a project need a Trust click in ZCode, so zn does not write them), so there is no project install. Run `zn hooks install zcode` without --project.');
   }
   const file = configFile(opts);
   const data = cfg.readJson(file);
@@ -562,7 +564,7 @@ function install(opts = {}) {
   }
   report.warnings.push('zn checks tool calls (PreToolUse, PermissionRequest) and prompts before they run: it blocks reads and writes of secret files, shell commands that handle secrets, MCP calls that would send a secret and prompts that contain one.');
   report.warnings.push('ZCode cannot rewrite what a tool returns: a value printed by a command or read from a file reaches the model. zn adds a notice to the output when it holds a secret. Keep secrets in the vault.');
-  report.warnings.push('ZCode runs hooks only from ' + file + ' (hooks of a project are ignored) and only when "hooks.enabled" is true' + (wasOff ? ': zn turned it on' : '') + '. Start a new ZCode session: a running one keeps the hooks it started with.');
+  report.warnings.push('ZCode runs hooks only from ' + file + ' (zn does not write hooks of a project) and only when "hooks.enabled" is true' + (wasOff ? ': zn turned it on' : '') + '. Start a new ZCode session: a running one keeps the hooks it started with.');
   report.warnings.push('ZCode lets a call run when its hook cannot start or crashes (only exit code 2 blocks). If the Node.js zn was installed with goes away, zn\'s launcher blocks the call instead; run `zn-gate check` to see that the hook works.');
   if (data.features && data.features.mcp === false) report.warnings.push('"features.mcp" is false in ' + file + ', so ZCode is expected to start no MCP server, zn\'s "secrets" server included (not tested).');
   return report;
@@ -579,7 +581,7 @@ function uninstall(opts = {}) {
   const file = configFile(opts);
   const report = { settings: file, backup: null, removed: 0, warnings: [] };
   if ((opts.scope || 'user') === 'project') {
-    report.warnings.push('ZCode ignores the hooks of a project, so zn never installs there: nothing to remove. Run `zn hooks uninstall zcode` without --project to remove the user hooks.');
+    report.warnings.push('zn never installs ZCode hooks in a project: nothing to remove. Run `zn hooks uninstall zcode` without --project to remove the user hooks.');
     return report;
   }
   if (!fs.existsSync(file)) return report;
@@ -634,7 +636,7 @@ function uninstall(opts = {}) {
   // The launcher (see handlerFor) is shared by every config of this machine: one uninstall leaves it in place,
   // only the machine-wide uninstall (opts.removeLauncher) deletes it.
   if (opts.removeLauncher === true) {
-    try { fs.unlinkSync(launcher.launcherFile(id, opts)); } catch (_) { /* none */ }
+    try { fs.unlinkSync(launcher().launcherFile(id, opts)); } catch (_) { /* none */ }
   }
   return report;
 }

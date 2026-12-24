@@ -63,6 +63,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { outsideRel } = require('../path-outside');
 // Loaded on first use: the hook does not run `claude` and child_process costs a few milliseconds to load.
 let spawnSyncLazy = null;
 function spawnSync(...args) {
@@ -75,8 +76,8 @@ const { shQuote, portablePath } = require('../shell-quote');
 const { claudeCodePolicyWarnings, managedDir } = require('./managed-policy');
 const cfg = require('./config-file');
 const { configParseError } = require('../config-parse');
-const { hooksOf } = cfg;
-const launcher = require('./launcher');
+const { hooksOf, backup } = cfg;
+const launcher = () => require('./launcher'); // only installing and removing hooks needs it
 const { isSecretsToolName } = require('../broker/secrets-tools');
 
 const id = 'claude-code';
@@ -174,14 +175,24 @@ function unknownToolEvent(base, toolName, ti) {
 
 function normalize(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const name = raw.hook_event_name;
-  const event = name === 'PreToolUse' ? 'pre_tool'
+  // An event with no readable name (the field is missing, null or renamed) is not ignored: a payload that carries a tool call is
+  // judged as the most protective kind, PreToolUse (PostToolUse when it has a result), and one that carries a prompt as a prompt.
+  // Otherwise a call would run unchecked on any install that does not name its hook (project installs, plugin hooks).
+  // An empty name is no name.
+  const named = typeof raw.hook_event_name === 'string' && raw.hook_event_name !== '';
+  const has = (k) => raw[k] !== undefined && raw[k] !== null;
+  const inferred = named ? undefined
+    : has('tool_name') || has('tool_input') ? (has('tool_response') ? 'PostToolUse' : 'PreToolUse')
+      : typeof raw.prompt === 'string' ? 'UserPromptSubmit' : undefined;
+  const name = named ? raw.hook_event_name : inferred;
+  // PermissionRequest (Claude Code is about to ask the person) is read like PreToolUse; only the experimental auto-allow answers it.
+  const event = name === 'PreToolUse' || name === 'PermissionRequest' ? 'pre_tool'
     : name === 'PostToolUse' ? 'post_tool'
       : name === 'UserPromptSubmit' ? 'user_prompt'
         : name === 'UserPromptExpansion' ? 'prompt_expansion'
           : name === 'ConfigChange' ? 'config_change'
             : name === 'InstructionsLoaded' ? 'instructions_loaded' : null;
-  const base = { event, cwd: raw.cwd || process.cwd(), sessionId: raw.session_id || null, raw };
+  const base = { event, permissionRequest: name === 'PermissionRequest', cwd: raw.cwd || process.cwd(), sessionId: raw.session_id || null, raw };
   // A configuration file changed during the session (source: user_settings, project_settings, local_settings, policy_settings,
   // skills), or an instruction file (CLAUDE.md, .claude/rules/*.md) was loaded into context. Neither carries a tool.
   if (event === 'config_change') return { ...base, tool: null, input: { texts: [] }, configSource: typeof raw.source === 'string' ? raw.source : '', filePath: typeof raw.file_path === 'string' ? raw.file_path : '' };
@@ -237,6 +248,12 @@ function buildUpdatedInput(ev, upd) {
 function respond(d) {
   const ev = d && d.event;
   if (!ev || !ev.event) return null;
+  // PermissionRequest: the one answer zn gives is an allow for a call its auto-allow marked safe. Never a deny, a rewrite or a notice:
+  // no answer leaves the question to the person.
+  if (ev.permissionRequest) {
+    return d.autoAllow === true && d.decision === 'allow'
+      ? { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } } : null;
+  }
   const out = respondInner(d, ev);
   // systemMessage: a notice shown to the user (not to the model). It can stand alone, on an allow that has nothing else to say.
   if (out && d.userMessage) out.systemMessage = d.userMessage;
@@ -375,15 +392,10 @@ function objectField(data, key, file) {
 function assertMcpFile(opts = {}) {
   if (opts.mcp === false || (opts.scope || 'user') !== 'project') return;
   const file = path.join(path.resolve(opts.projectDir || process.cwd()), '.mcp.json');
-  if (fs.existsSync(file)) objectField(readJson(file), 'mcpServers', file);
-}
-
-function backup(file) {
-  if (!fs.existsSync(file)) return null;
-  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '');
-  const dest = file + '.bak-zn-' + stamp;
-  fs.copyFileSync(file, dest);
-  return dest;
+  if (!fs.existsSync(file)) return;
+  const s = objectField(readJson(file), 'mcpServers', file)[MCP_SERVER_NAME];
+  // Uninstall would remove zn's server from it: the same project-file rule as the settings file.
+  if (s && isZnSecretsServer(s)) cfg.assertProjectPath(file, opts, 'uninstall', id);
 }
 
 function stripOurs(groups) {
@@ -391,7 +403,7 @@ function stripOurs(groups) {
   const out = [];
   for (const g of groups) {
     if (!g || !Array.isArray(g.hooks)) { out.push(g); continue; }
-    const hooks = g.hooks.filter((h) => !(h && typeof h.command === 'string' && (OUR_COMMAND_RE.test(entryText(h)) || launcher.isProjectGuard(h.command, id))));
+    const hooks = g.hooks.filter((h) => !(h && typeof h.command === 'string' && (OUR_COMMAND_RE.test(entryText(h)) || launcher().isProjectGuard(h.command, id))));
     if (hooks.length) out.push({ ...g, hooks });
   }
   return out;
@@ -399,7 +411,7 @@ function stripOurs(groups) {
 
 // command: one command for every event, or a function of the event name (the launcher needs it) that returns the command, or
 // {command, args} for the exec form (no shell).
-function ourHooks(command) {
+function ourHooks(command, extra = {}) {
   const h = (event) => {
     const c = typeof command === 'function' ? command(event) : command;
     return { type: 'command', ...(typeof c === 'string' ? { command: c } : c), timeout: HOOK_TIMEOUT_S };
@@ -418,6 +430,9 @@ function ourHooks(command) {
     // context (only recorded). Neither has onFailure: a hook that cannot run leaves the session as it was.
     ConfigChange: { hooks: [h('ConfigChange')] },
     InstructionsLoaded: { hooks: [h('InstructionsLoaded')] },
+    // Experimental auto-allow (off by default): registered only when the account turned it on. With no onFailure, a hook that fails
+    // leaves the question to the person.
+    ...(extra.autoAllow ? { PermissionRequest: { matcher: '^Bash$', hooks: [h('PermissionRequest')] } } : {}),
   };
 }
 
@@ -430,16 +445,16 @@ function ourHooks(command) {
 function commandFor(opts = {}, notes = []) {
   if (opts.command) return hookCommand(opts);
   // A project install names `zn` on the PATH inside zn's own start guard (launcher.projectShCommand): a missing zn or Node.js blocks.
-  if ((opts.scope || 'user') === 'project') return (event) => launcher.projectShCommand(id, event);
+  if ((opts.scope || 'user') === 'project') return (event) => launcher().projectShCommand(id, event);
   const node = opts.nodePath || process.execPath;
   const runner = opts.runnerPath || runnerPath();
-  const file = launcher.writeLauncher(id, node, runner, { ...opts, deadlineS: launcher.launcherDeadlineS(HOOK_TIMEOUT_S), deadlineSoft: true });
+  const file = launcher().writeLauncher(id, node, runner, { ...opts, deadlineS: launcher().launcherDeadlineS(HOOK_TIMEOUT_S), deadlineSoft: true });
   // Linux: the static launcher in exec form (`args`: Claude Code starts it with no shell), so no dynamic loader runs before zn can
   // refuse a loader variable (see static-launcher.js). Elsewhere, or when it cannot be set up, the launcher script as before.
   const sl = require('./static-launcher');
   const st = sl.useStatic(opts, notes, id);
   if (st) return (event) => ({ command: st, args: sl.execParts(st, id, event, file, [event]).slice(1) });
-  return (event) => launcher.launcherCommand(file, event, opts.platform);
+  return (event) => launcher().launcherCommand(file, event, opts.platform);
 }
 
 function mcpServerConfig(opts = {}) {
@@ -464,6 +479,11 @@ function removeProjectMcp(opts, report) {
       return;
     }
     if (isBareZnSecrets(servers[MCP_SERVER_NAME])) {
+      const problem = require('../project-file').projectFileProblem(file, path.resolve(opts.projectDir || process.cwd()));
+      if (problem) {
+        report.warnings.push(problem.message + ', so ' + file + ' was left as it is (zn only edits a plain file inside the project); ' + PROJECT_MCP_NOTE);
+        return;
+      }
       report.mcpBackup = backup(file);
       delete servers[MCP_SERVER_NAME];
       writeFileAtomic(file, cfg.stringifyJson(data), 0o644);
@@ -523,15 +543,21 @@ function znOnPath(opts = {}) {
  */
 function install(opts = {}) {
   const file = settingsFile(opts);
+  cfg.assertProjectPath(file, opts, 'install', id);
   const data = readJson(file);
   const report = { settings: file, backup: backup(file), warnings: [] };
   data.hooks = hooksOf(data, file);
   const notes = [];
-  const ours = ourHooks(commandFor(opts, notes));
+  const autoAllow = opts.autoAllow !== undefined ? opts.autoAllow === true : require('../hooks/auto-allow').enabledIn(require('../hooks/runner').readConfig(opts.home).hooks);
+  const ours = ourHooks(commandFor(opts, notes), { autoAllow });
   report.warnings.push(...notes);
   for (const [event, group] of Object.entries(ours)) {
     data.hooks[event] = stripOurs(data.hooks[event]);
     data.hooks[event].push(group);
+  }
+  if (!ours.PermissionRequest && data.hooks.PermissionRequest !== undefined) {
+    const kept = stripOurs(data.hooks.PermissionRequest);
+    if (kept.length) data.hooks.PermissionRequest = kept; else delete data.hooks.PermissionRequest;
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   writeFileAtomic(file, cfg.stringifyJson(data), 0o644);
@@ -555,6 +581,7 @@ function install(opts = {}) {
 
 function uninstall(opts = {}) {
   const file = settingsFile(opts);
+  cfg.assertProjectPath(file, opts, 'uninstall', id);
   const report = { settings: file, backup: null, removed: 0, warnings: [] };
   assertMcpFile(opts);
   if (fs.existsSync(file)) {
@@ -574,7 +601,7 @@ function uninstall(opts = {}) {
       // so uninstalling one profile leaves it in place: deleting it would make the other profiles' hooks exit 127,
       // which Claude Code runs through as a non-blocking error. Only the machine-wide uninstall removes it.
       if ((opts.scope || 'user') !== 'project' && opts.removeLauncher === true) {
-        try { fs.unlinkSync(launcher.launcherFile(id, opts)); } catch (_) { /* none */ }
+        try { fs.unlinkSync(launcher().launcherFile(id, opts)); } catch (_) { /* none */ }
       }
     }
   }
@@ -838,7 +865,7 @@ function launcherEnvIsClean(s, opts, files) {
   const win = process.platform === 'win32';
   const places = require('../exe').projectPlaces(opts.cwd || process.cwd(), opts.env || process.env, win);
   const exe = require('../exe');
-  const inside = (p, d) => { const rel = path.relative(d, p); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)); };
+  const inside = (p, d) => { const rel = path.relative(d, p); return rel === '' || (!outsideRel(rel)); };
   if (files.some((f) => exe.inPlaces(f, places) || places.some((d) => inside(realOf(f) || path.resolve(f), d)))) return false;
   // Nothing in the entry may change what that Node.js loads: no NODE_OPTIONS or NODE_PATH, no LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH, DYLD_* or OPENSSL_CONF (they load code into any program), and no folder to run in
   // that is inside the project.

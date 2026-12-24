@@ -13,8 +13,10 @@
  */
 
 const fs = require('fs');
+const { readRegularText, writeFileAtomic } = require('./safe-write');
 const os = require('os');
 const path = require('path');
+const { userHome, _useRealHome } = require('./user-home');
 
 const KEEP_DAYS = 90;
 const TYPE_RE = /^[A-Z0-9](?:[A-Z0-9_]{0,62}[A-Z0-9])?$/;
@@ -25,27 +27,6 @@ function znHome() {
   if (process.env.ZN_HOME) return path.resolve(process.env.ZN_HOME);
   return path.join(os.homedir(), '.zn');
 }
-
-/*
- * The .zn folder in the home directory of the operating-system account running this process, or null when the system
- * does not report one. Used for settings a project must not be able to redirect (the opt-in cloud check of tool output).
- * os.homedir() is not used here: it follows HOME (and USERPROFILE on Windows), which a project can set for the agent.
- * os.userInfo().homedir comes from the account itself: the passwd entry (getpwuid_r) on Linux and macOS, the profile
- * directory of the process token (GetUserProfileDirectoryW) on Windows. ZN_HOME is not read either. When os.userInfo()
- * throws (no passwd entry for the uid, as in some containers), the answer is null and callers treat it as "off".
- */
-let realHomeForTests = null;
-function userHome() {
-  try {
-    const home = realHomeForTests ? realHomeForTests() : os.userInfo().homedir;
-    return typeof home === 'string' && home ? path.join(path.resolve(home), '.zn') : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-/** Tests only: a function returning the account home userHome() should use, or null to restore os.userInfo(). */
-function _useRealHome(fn) { realHomeForTests = typeof fn === 'function' ? fn : null; }
 
 function statsFile() {
   return path.join(znHome(), 'stats.json');
@@ -100,7 +81,7 @@ function empty() {
 
 function load(file = statsFile()) {
   try {
-    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const data = JSON.parse(readRegularText(file));
     if (!data || typeof data !== 'object' || typeof data.days !== 'object') return empty();
     if (typeof data.events !== 'object' || !data.events) data.events = {};
     return data;
@@ -110,12 +91,29 @@ function load(file = statsFile()) {
 }
 
 /**
+ * The state of the stats file: 'missing' (no file yet: a new install), 'damaged' (the file is empty, not JSON, not in
+ * the stats shape, or cannot be read) or 'ok'. Read-only and never throws; load() keeps its own fallback.
+ */
+function fileState(file = statsFile()) {
+  let data;
+  try {
+    data = JSON.parse(readRegularText(file));
+  } catch (e) {
+    return e && e.code === 'ENOENT' ? 'missing' : 'damaged';
+  }
+  const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!isObj(data) || !isObj(data.days)) return 'damaged';
+  // events is optional, but when present it must be a mapping (the Python package checks the same).
+  return data.events == null || isObj(data.events) ? 'ok' : 'damaged';
+}
+
+/**
  * A stats file that cannot be read is replaced by a fresh one on the next write. Keep the first unreadable copy
  * next to it (stats.damaged.json) so the history is not lost without a trace. Best effort, never throws.
  */
 function keepDamagedCopy(file) {
   let text;
-  try { text = fs.readFileSync(file, 'utf8'); } catch { return; }
+  try { text = readRegularText(file); } catch { return; }
   try {
     const data = JSON.parse(text);
     if (data && typeof data === 'object' && typeof data.days === 'object') return;
@@ -127,13 +125,7 @@ function keepDamagedCopy(file) {
 
 function save(data, file = statsFile()) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
-    fs.renameSync(tmp, file);
-  } finally {
-    try { fs.unlinkSync(tmp); } catch { /* renamed: nothing left */ }
-  }
+  writeFileAtomic(file, JSON.stringify(data));
 }
 
 const DAY_MS = 86400000;
@@ -289,5 +281,5 @@ function topRules({ days = TOP_RULES_DAYS, limit = TOP_RULES_LIMIT, now = new Da
     .map(([id, count]) => ({ id, name: TOP_RULE_NAME, count }));
 }
 
-module.exports = { topRules, TOP_RULES_DAYS, znHome, userHome, _useRealHome, record, recordEvent, summary, load, statsFile, enabled, normType, normName, today, KEEP_DAYS, known,
+module.exports = { fileState, topRules, TOP_RULES_DAYS, znHome, userHome, _useRealHome, record, recordEvent, summary, load, statsFile, enabled, normType, normName, today, KEEP_DAYS, known,
   percentile, latencySummary, latencyReport, LATENCY_KEEP };

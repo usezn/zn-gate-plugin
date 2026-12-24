@@ -5,6 +5,8 @@
  *   zn team join <znj_token> | - | (ZN_TEAM_JOIN_TOKEN) [--api https://...] [--agent claude-code|codex|...] [--include-history]
  *   zn team status [--json] [--rules]
  *   zn team sync                      download the policy now and upload the audit log
+ *   zn team status-report accept|stop turn the status report on (once, for a machine that joined before it
+ *                                     existed) or off
  *   zn team leave
  *
  * and the local OpenTelemetry export of the audit log (free, no account):
@@ -29,8 +31,9 @@ const { messageWithUnlockHint, fsErrorText } = require('../errors');
 const { isVerbose } = require('../verbose');
 const messages = require('../messages');
 const { znCommand } = require('../zn-command');
+const { localOnlyEnv } = require('../env-flag');
 
-const USAGE = 'usage: zn team join <token> | zn team join - | ZN_TEAM_JOIN_TOKEN=... zn team join [--api URL] [--agent ID] [--include-history] | zn team status [--json] [--rules] | zn team sync | zn team leave | zn team managed-config [--agent ID|all] [--os macos|linux|windows|all] [--managed-hooks-only] [--exclusive-mcp] [--json]';
+const USAGE = 'usage: zn team join <token> | zn team join - | ZN_TEAM_JOIN_TOKEN=... zn team join [--api URL] [--agent ID] [--include-history] | zn team status [--json] [--rules] | zn team sync | zn team status-report accept|stop | zn team leave | zn team managed-config [--agent ID|all] [--os macos|linux|windows|all] [--managed-hooks-only] [--exclusive-mcp] [--json]';
 const JOIN_TOKEN_ENV = 'ZN_TEAM_JOIN_TOKEN';
 // Largest export kept in memory before it is written to stdout (larger logs: --out FILE).
 let STDOUT_EXPORT_MAX_BYTES = 64 * 1024 * 1024;
@@ -61,6 +64,7 @@ function describePolicy(p) {
   if (p.state === 'invalid') return 'the stored copy could not be verified (' + (p.error || 'invalid') + ') -- INVALID: strict mode (every secret is blocked, nothing is opened) until a valid policy arrives; run `zn team sync`';
   const base = 'version ' + p.version + ', valid until ' + p.expires_at;
   if (p.state === 'expired' && p.clock === 'behind') return base + " -- STRICT MODE (only restrictions apply): this computer's clock is behind the time this policy was issued. Check the computer's date and time.";
+  if (p.state === 'expired' && p.subscription_inactive_at) return base + " -- EXPIRED: strict mode (only restrictions apply; nothing the organization opened stays open) because your organization's Team subscription is not active. Ask your organization owner or admin.";
   if (p.state === 'expired') return base + " -- EXPIRED: strict mode (only restrictions apply) until zn can reach the server. If this computer is online, check its date and time.";
   return base;
 }
@@ -157,11 +161,13 @@ async function statusCmd(args) {
     install_id: (info && info.install_id) || (team && team.install_id) || null,
     api_base: (info && info.api_base) || (team && team.api_base) || null,
     revoked_at: info ? info.revoked_at : null,
-    policy: st ? { state: st.state, version: st.version || null, expires_at: st.expires_at || null, change } : null,
+    policy: st ? { state: st.state, version: st.version || null, expires_at: st.expires_at || null, ...(st.subscription_inactive_at ? { subscription_inactive_at: st.subscription_inactive_at } : {}), change } : null,
     upload: { pending, last_upload: upload && upload.last_upload, last_status: upload && upload.last_status },
     // true until a valid organization policy has been applied on this machine
     join_pending: joined && (!st || st.state === 'none' || st.state === 'invalid'),
     last_sync: (info && info.last_sync) || null,
+    // Whether the status report is on and the exact last body (from the vault; null while it is locked).
+    status_report: (info && info.status_report) || null,
     // The server was not told yet that an installation left: kept in the vault and retried.
     revocation_pending: (info && Array.isArray(info.revocations)) ? info.revocations : [],
     // Pending revocations that were dropped because more than 8 were waiting: the server was never told about them.
@@ -181,6 +187,11 @@ async function statusCmd(args) {
   out('Installation: ' + res.install_id + ' via ' + res.api_base);
   if (res.revoked_at) out('REMOVED FROM ORG on ' + res.revoked_at + '. ' + messages.TEAM_REMOVED + ' Note: the cached policy still applies until it expires, then strict mode.');
   out('Policy:       ' + describePolicy(st));
+  if (st && st.subscription_inactive_at && st.state !== 'expired') {
+    out("Subscription: NOT ACTIVE (the server said so on " + st.subscription_inactive_at + "). Your organization's Team subscription is not active. " +
+      (st.state === 'active' ? 'The last policy applies until ' + st.expires_at + '; after that this machine is in strict mode (only restrictions apply; nothing the organization opened stays open). ' : 'No policy is applied on this machine. ') +
+      'Ask your organization owner or admin.');
+  }
   if (wantRules) for (const l of rulesLines(res.rules)) out(l);
   if (change) { const lines = describeChange(change); out('Policy change: ' + lines[0]); for (const l of lines.slice(1)) out(l); }
   out('Audit upload: ' + (pending == null ? 'unknown' : pending + ' records pending') +
@@ -192,11 +203,30 @@ async function statusCmd(args) {
       // A removed installation cannot sync again: retrying would not help.
       (res.revoked_at ? '' : '; run `zn team sync` to retry')));
   }
+  for (const l of describeStatusReport(res.status_report)) out(l);
   for (const l of describeRevocations(res.revocation_pending)) out(l);
   for (const l of describeDropped(res.revocations_dropped)) out(l);
   if (wantRules) out('Local view only: with --rules the vault and the server were not contacted, so upload counts, last sync and removal status are left out. Run `zn team status` without --rules for those.');
   else if (!info) out('The vault is locked: policy downloads and uploads resume after `' + znCommand('unlock') + '`.');
   return 0;
+}
+
+/* Lines for `zn team status` about the status report: on or off, and the exact body and time of the last attempt. */
+function describeStatusReport(sr) {
+  if (!sr) return [];
+  if (!sr.on) {
+    return [
+      'Status report: OFF. Nothing about this machine is sent besides the policy request and the audit upload.',
+      '  Your organization can show zn-gate version, OS, policy version and state, and which agents have hooks, if you accept it once: `zn team status-report accept` (a dialog asks you).',
+    ];
+  }
+  const lines = ['Status report: on (accepted ' + (sr.accepted_at || 'earlier') + (sr.via === 'join' ? ', when you joined' : '') + '). Stop it with `zn team status-report stop`.'];
+  const l = sr.last;
+  if (!l) { lines.push('  Not sent yet: it goes out with the next sync (every 15 minutes while the vault is unlocked), or run `zn team sync`.'); return lines; }
+  lines.push('  Last attempt: ' + (l.ok ? 'sent ' + l.at : 'FAILED ' + l.at + ': ' + (l.error || 'unknown') + (l.last_ok_at ? ' (last success ' + l.last_ok_at + ')' : ' (never succeeded)')));
+  if (sr.unsupported) lines.push('  The server does not take status reports yet; zn-gate asks again after a day.');
+  if (l.body) lines.push('  Body: ' + JSON.stringify(l.body));
+  return lines;
 }
 
 /* Lines for `zn team status` about installations that left but whose revocation the server has not taken yet. */
@@ -226,7 +256,7 @@ async function syncCmd() {
   const o = syncOutcome(r);
   // The three failures with one plain cause and one next step: removed, offline, organization inactive.
   const inactive = Boolean(r.upload) && r.upload.status === 'inactive';
-  const special = pol.status === 'revoked' ? 'revoked' : inactive ? 'inactive' : pol.status === 'offline' && !(r.upload && r.upload.status === 'tampered') ? 'offline' : null;
+  const special = pol.status === 'revoked' ? 'revoked' : pol.status === 'no_subscription' ? 'nosub' : inactive ? 'inactive' : pol.status === 'offline' && !(r.upload && r.upload.status === 'tampered') ? 'offline' : null;
   if (!special) out('Policy: ' + (pol.status === 'updated' || pol.status === 'current' ? pol.status + ' (version ' + pol.version + ')' : pol.status + (pol.error ? ': ' + pol.error : '')));
   if (r.upload && !special) out('Audit upload: ' + r.upload.status + ', ' + (r.upload.uploaded || 0) + ' sent, ' + (r.upload.pending > 0 ? r.upload.pending : 0) + ' pending');
   if (r.revocations && r.revocations.pending) out('Revocation: the server has not taken the earlier leave yet (' + r.revocations.pending + ' pending); see `zn team status`.');
@@ -235,12 +265,37 @@ async function syncCmd() {
   if (r.upload && r.upload.status === 'tampered') out('Nothing was uploaded: ' + r.upload.error + '. Keep a copy of the audit log, look into the change, then run `' + znCommand('vault verify --acknowledge') + '` in your own terminal.');
   // Exit 0 only with a valid policy applied and no failed upload.
   if (special === 'revoked') err('[zn] ' + messages.TEAM_REMOVED);
+  else if (special === 'nosub') {
+    err('[zn] sync incomplete: ' + o.problems.join('; '));
+    // The upload also found the organization inactive: say what happens to the audit records that wait here.
+    if (inactive) err('[zn] ' + messages.teamPendingKept(r.upload.pending));
+  }
   else if (special === 'inactive') err('[zn] ' + messages.teamSyncInactive(r.upload.pending));
   else if (special === 'offline') {
     err('[zn] ' + messages.teamSyncNoNetwork().split('\ndetails: ')[0]);
     if (isVerbose() && pol.error) err('[zn] details: ' + pol.error);
   } else if (!o.ok) err('[zn] sync incomplete: ' + o.problems.join('; '));
   return o.ok ? 0 : 1;
+}
+
+/* zn team status-report accept|stop: the one-time acceptance for a machine that joined before status reports existed. */
+async function statusReportCmd(args) {
+  const action = args[2];
+  if (action !== 'accept' && action !== 'stop') { err('[zn] usage: zn team status-report accept | zn team status-report stop'); return 2; }
+  const r = await withClient((c) => c.teamStatusReport({ action }));
+  const label = r.org_name ? r.org_name + ' (' + r.org + ')' : r.org;
+  if (action === 'stop') {
+    if (r.already) { out('Status report is already off for ' + label + '.'); return 0; }
+    const fr = r.final_report;
+    out('Status report is off for ' + label + '. Nothing about this machine is sent besides the policy request and the audit upload.');
+    if (fr && fr.sent) out('One last report was sent first, so the organization has the state of this machine from now.');
+    else out('The organization was NOT told: the last report could not be sent' + (fr && fr.error ? ' (' + fr.error + ')' : '') + '. It will see this machine stop reporting.');
+  } else if (r.already) {
+    out('Status report is already on for ' + label + '. `zn team status` shows the last one sent.');
+  } else {
+    out('Status report is on for ' + label + '. It goes out with the next sync (every 15 minutes while the vault is unlocked); `zn team sync` sends it now, and `zn team status` shows exactly what was sent.');
+  }
+  return 0;
 }
 
 async function leaveCmd() {
@@ -273,9 +328,14 @@ async function runTeamCommand(args, io) {
   try {
     const sub = args[1];
     if (args.slice(1).some((a) => a === '-h' || a === '--help')) { out(USAGE); return 0; }
+    if ((sub === 'join' || sub === 'sync' || sub === 'status-report' || sub === 'leave') && localOnlyEnv()) {
+      err('[zn] ZN_LOCAL_ONLY is set, so `zn team ' + sub + '` (it talks to zn cloud) was not run. Unset ZN_LOCAL_ONLY to use it.');
+      return 1;
+    }
     if (sub === 'join') return await joinCmd(args, io);
     if (sub === 'status' || sub === undefined) return await statusCmd(args);
     if (sub === 'sync') return await syncCmd();
+    if (sub === 'status-report') return await statusReportCmd(args);
     if (sub === 'leave') return await leaveCmd();
     if (sub === 'managed-config') return require('./managed-config').run(args.slice(2));
     err('[zn] ' + messages.teamNotACommand(sub));
@@ -288,6 +348,8 @@ async function runTeamCommand(args, io) {
 
 /** zn vault log export --otlp: args after "export". Returns the exit code. */
 async function runLogExport(args) {
+  // A help request is answered on stdout with exit code 0; a missing --otlp is a usage error.
+  if (args.some((a) => a === '-h' || a === '--help')) { out(EXPORT_USAGE); return 0; }
   if (!args.includes('--otlp')) { err(EXPORT_USAGE); return 2; }
   try {
     const team = policy.readTeam();

@@ -24,6 +24,7 @@
  */
 
 const fs = require('fs');
+const { appendLineSafe } = require('../safe-write');
 const os = require('os');
 const path = require('path');
 const readline = require('readline');
@@ -33,7 +34,7 @@ const { gitStatusOf, realTargetOf } = require('./files');
 const policy = require('../hooks/policy');
 const deps = require('../deps');
 const CLOUD_KEY_SECRET = require('../cloud-key').VAULT_SECRET;
-const { pickOpening, warnNotice, WARN_REASON } = require('../team/effective');
+const { teamStrictNote, pickOpening, warnNotice, WARN_REASON } = require('../team/effective');
 
 // Not available on Windows: 0 there, and the path checks still run.
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
@@ -223,7 +224,7 @@ function createSecretsServer(opts = {}) {
       }
       if (s.deny) {
         await audit({ secret: m.name, mode: s.mode, tool: 'mcp:secrets_http_request', argv0: null, host, decision: 'deny', reason: 'policy:org_deny' });
-        return denied(m.marker + ' is blocked for this agent by your organization policy. No request was made.');
+        return denied(m.marker + ' is blocked for this agent by your organization policy. No request was made.' + teamStrictNote(s));
       }
       // The key `zn-gate connect` keeps in the vault is for zn-gate's own analysis calls only. An agent could use it
       // here to revoke the key (DELETE) or spend its quota, so this tool never fills it in, whatever its allowHosts.
@@ -240,7 +241,7 @@ function createSecretsServer(opts = {}) {
       }
       if (!markers.hostAllowed(s.allowHosts, host)) {
         await audit({ secret: m.name, mode: s.mode, tool: 'mcp:secrets_http_request', argv0: null, host, decision: 'deny', reason: 'host not in allowHosts' });
-        return denied(m.marker + ' may not be sent to ' + host + ' (allowed: ' + ((s.allowHosts || []).join(', ') || 'none') + '). No request was made.');
+        return denied(m.marker + ' may not be sent to ' + host + ' (allowed: ' + ((s.allowHosts || []).join(', ') || 'none') + '). No request was made.' + teamStrictNote(s));
       }
       // An empty list (cut down by the organization policy) allows nowhere.
       const allowIn = Array.isArray(s.allowIn) ? s.allowIn : ['header'];
@@ -364,7 +365,7 @@ function createSecretsServer(opts = {}) {
         why = 'the file changed while it was being opened';
       } else if (exists && fst.nlink > 1) {
         why = 'it has other hard links, so it could be another file';
-      } else if (dest && (dest.kind === 'agent_config' || dest.kind === 'zn_state')) {
+      } else if (dest && (dest.kind === 'agent_config' || dest.kind === 'zn_state' || dest.kind === 'unresolved')) {
         why = 'the location is agent or zn configuration';
       } else if (approvedAt === null && !markers.isInside(path.dirname(real), realOrSelf(project))) {
         why = 'its directory resolves outside the project';
@@ -396,6 +397,7 @@ function createSecretsServer(opts = {}) {
     if (readDeny) return denied(readDeny);
     const dest = policy.classifyPath(out, { cwd, home });
     if (dest && dest.kind === 'zn_state') return denied('cannot write into ~/.zn');
+    if (dest && dest.kind === 'unresolved') return denied('the output path is a Windows device path that does not name a drive');
     // The agents' hook and plugin settings are never written from here: a
     // secret there could switch off the checks that protect it.
     if (dest && dest.kind === 'agent_config') return denied('cannot write agent hook or plugin configuration (' + dest.reason + ')');
@@ -433,7 +435,7 @@ function createSecretsServer(opts = {}) {
       if (!s) return textResult({ error: 'ZN_NOT_FOUND', message: 'secret ' + m.name + ' is not in the vault' }, true);
       if (s.deny) {
         await audit({ secret: m.name, mode: s.mode, tool: 'mcp:secrets_render_file', argv0: null, host: null, decision: 'deny', reason: 'policy:org_deny' });
-        return denied(m.marker + ' is blocked for this agent by your organization policy. Nothing was written.');
+        return denied(m.marker + ' is blocked for this agent by your organization policy. Nothing was written.' + teamStrictNote(s));
       }
       if (s.mode !== 'file') {
         await audit({ secret: m.name, mode: s.mode, tool: 'mcp:secrets_render_file', argv0: null, host: null, decision: 'deny', reason: 'mode is not file' });
@@ -510,17 +512,25 @@ function createSecretsServer(opts = {}) {
     if (bad) return denied('invalid name: ' + bad);
     const reason = String(args.reason || '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 300);
     const rec = { ts: new Date().toISOString(), name, reason, agent };
+    let logNote;
     try {
       const dir = process.env.ZN_HOME ? require('../stats').znHome() : path.join(home, '.zn');
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      fs.appendFileSync(path.join(dir, 'requests.jsonl'), JSON.stringify(rec) + '\n', { mode: 0o600 });
-    } catch (_) { /* best effort */ }
+      appendLineSafe(path.join(dir, 'requests.jsonl'), JSON.stringify(rec) + '\n');
+    } catch (err) {
+      /* best effort; a link or special file is refused and said so. The agent gets no local path: the full
+       * error (which names the file) goes to stderr only. */
+      if (err && (err.code === 'ELINK' || err.code === 'ENOTREG' || err.code === 'EFOREIGN')) {
+        logNote = ' The request could not be written to the request log.';
+        try { process.stderr.write('zn: ' + err.message + '\n'); } catch (_) { /* no stderr */ }
+      }
+    }
     await audit({ secret: name, mode: null, tool: 'mcp:secrets_request', argv0: null, host: null, decision: 'ask', reason: reason.slice(0, 120) });
     notify('zn: ' + agent + ' asks for secret ' + name + (reason ? ' (' + reason + ')' : '') + '. Add it with: zn secret set ' + name);
     return textResult({
       requested: name,
       message: 'Asked the user. They add it in their own terminal with `zn secret set ' + name + '` (with --host or --command to allow its use). ' +
-        'Tell the user this, then use the marker ' + markers.markerFor(name) + ' once it is stored.',
+        'Tell the user this, then use the marker ' + markers.markerFor(name) + ' once it is stored.' + (logNote || ''),
     });
   }
 

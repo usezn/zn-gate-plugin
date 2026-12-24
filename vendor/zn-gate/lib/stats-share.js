@@ -14,10 +14,14 @@
  */
 
 const fs = require('fs');
+const { writeFileAtomic } = require('./safe-write');
 const path = require('path');
 const crypto = require('crypto');
 const https = require('https');
 const stats = require('./stats');
+const { localOnlyEnv } = require('./env-flag');
+const userConfig = require('./user-config');
+const { loadConfigFile } = userConfig;
 
 const ENDPOINT = 'https://api.usezn.com/v1/telemetry';
 const MAX_TYPES = 100;
@@ -30,16 +34,20 @@ function configFile() {
   return path.join(path.dirname(stats.statsFile()), 'config.json');
 }
 
+// Reads only: a settings file that cannot be used reads as no settings (sharing stays off). Writers use readConfigForWrite.
 function readConfig() {
-  try { return JSON.parse(fs.readFileSync(configFile(), 'utf8')) || {}; } catch { return {}; }
+  const r = loadConfigFile(configFile());
+  return r.state === 'ok' ? r.data : {};
+}
+
+function readConfigForWrite() {
+  return userConfig.readConfigForWrite(configFile());
 }
 
 function writeConfig(cfg) {
   const file = configFile();
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  writeFileAtomic(file, JSON.stringify(cfg, null, 2) + '\n');
 }
 
 function status() {
@@ -48,7 +56,7 @@ function status() {
 }
 
 function setShare(on) {
-  const cfg = readConfig();
+  const cfg = readConfigForWrite();
   const prev = cfg.stats || {};
   // A new random id each time sharing is turned on: turning it off and on again unlinks old reports.
   if (on && prev.share === true && prev.install_id) return status();
@@ -130,6 +138,8 @@ function post(report) {
  * server stores one report per (install_id, day), so sending a day again replaces it and counts nothing twice.
  * Returns { sent, failed, sentDays, failedDays }. */
 async function sendPending({ now = new Date(), print = () => {} } = {}) {
+  // ZN_LOCAL_ONLY: nothing is sent to zn cloud, counts included. Nothing is marked as sent either.
+  if (localOnlyEnv()) return { sent: 0, failed: 0, sentDays: [], failedDays: [], skipped: 'local-only' };
   const reports = pendingReports(now);
   let sent = 0;
   let failed = 0;
@@ -142,9 +152,15 @@ async function sendPending({ now = new Date(), print = () => {} } = {}) {
       sent++;
       sentDays.push(r.day);
       if (advance) {
-        const cfg = readConfig();
-        cfg.stats = { ...(cfg.stats || {}), sent_until: stats.today(new Date(Date.parse(r.day + 'T00:00:00Z') + 86400000)) };
-        writeConfig(cfg);
+        try {
+          const cfg = readConfigForWrite();
+          cfg.stats = { ...(cfg.stats || {}), sent_until: stats.today(new Date(Date.parse(r.day + 'T00:00:00Z') + 86400000)) };
+          writeConfig(cfg);
+        } catch (e) {
+          // A settings file that cannot be used is left as it is; the report may be sent again next time.
+          if (!(e && e.code === 'ZN_CONFIG_CORRUPT')) throw e;
+          advance = false;
+        }
       }
     } else {
       advance = false;

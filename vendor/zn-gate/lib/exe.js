@@ -416,7 +416,8 @@ function execPath(opened, real) {
 
 function isInside(child, parent) {
   const rel = path.relative(parent, child);
-  return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+  // Outside means the parent segment itself ("..", "../x"): a name such as "..cache" is inside. Kept local: this file is part of the vault client integrity list.
+  return rel === '' || (!!rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 
 /**

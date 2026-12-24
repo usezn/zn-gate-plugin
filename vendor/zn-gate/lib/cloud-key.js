@@ -23,7 +23,9 @@
  */
 
 const fs = require('fs');
+const { writeFileAtomic } = require('./safe-write');
 const path = require('path');
+const userConfig = require('./user-config');
 
 const KEY_RE = /^[A-Za-z0-9._-]{16,256}$/;
 const VAULT_SECRET = 'ZN_CLOUD_API_KEY';
@@ -124,8 +126,14 @@ function configFile() {
   return path.join(znHome(), 'config.json');
 }
 
+// Reads only: a settings file that cannot be used reads as no settings. Writers use readConfigForWrite.
 function readConfigAt(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch (_) { return {}; }
+  const r = userConfig.loadConfigFile(file);
+  return r.state === 'ok' ? r.data : {};
+}
+
+function readConfigForWrite() {
+  return userConfig.readConfigForWrite(configFile());
 }
 
 function readConfig() {
@@ -135,9 +143,7 @@ function readConfig() {
 function writeConfig(cfg) {
   const file = configFile();
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  writeFileAtomic(file, JSON.stringify(cfg, null, 2) + '\n');
 }
 
 /** {store, connectedAt, last4} when `connect` stored a key, else null. Never the key. */
@@ -152,20 +158,26 @@ function readMarker(file) {
 }
 
 function writeMarker(marker) {
-  const cfg = readConfig();
+  const cfg = readConfigForWrite();
   cfg.cloud = { store: marker.store, connectedAt: marker.connectedAt || new Date().toISOString(), last4: marker.last4 || undefined };
   writeConfig(cfg);
 }
 
 function clearMarker() {
-  const cfg = readConfig();
+  const cfg = readConfigForWrite();
   if (!('cloud' in cfg)) return;
   delete cfg.cloud;
   writeConfig(cfg);
 }
 
 /** Remove only zn's own setting, whatever state the keychain or vault is in. */
-function forgetMarker() { clearMarker(); }
+function forgetMarker() {
+  try { clearMarker(); } catch (e) {
+    // The file stays as it is; the caller already reports what is left.
+    if (!(e && e.code === 'ZN_CONFIG_CORRUPT')) throw e;
+    process.stderr.write('zn-gate: ' + e.message + '\n');
+  }
+}
 
 /** True when `zn-gate connect` has stored a key (a cheap file read; no keychain access). */
 function isConnected() {
@@ -234,6 +246,7 @@ class NoSecureStore extends Error {
 /** Store the key and record the marker. Returns the store used. Throws NoSecureStore or the store's error. */
 async function saveKey(key, deps) {
   if (!usableApiKey(key)) throw new Error('not a usable API key');
+  readConfigForWrite(); // refuse before anything is stored when the settings file cannot take the marker
   const store = await availableStore(deps);
   if (!store) throw new NoSecureStore();
   if (store === 'keychain') {

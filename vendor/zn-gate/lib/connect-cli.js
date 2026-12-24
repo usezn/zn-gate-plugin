@@ -33,6 +33,8 @@ const USAGE_DISCONNECT = 'Usage: zn-gate disconnect [--revoke | --no-revoke]\n';
 
 const STORE_WORDS = { keychain: 'your system keychain', vault: 'the zn vault' };
 
+const { localOnlyEnv } = require('./env-flag');
+
 function defaults(io = {}) {
   return {
     out: io.out || ((s) => process.stdout.write(s)),
@@ -144,6 +146,10 @@ async function connect(args, io) {
     c.err(looksLikeKey ? messages.CONNECT_KEY_ON_COMMAND_LINE + '\n' : USAGE_CONNECT);
     return 2;
   }
+  if (localOnlyEnv()) {
+    c.err('ZN_LOCAL_ONLY is set, so `zn-gate connect` (it talks to usezn.com) was not run. Unset ZN_LOCAL_ONLY to connect.\n');
+    return 1;
+  }
   try { c.tty.requireHuman('zn-gate connect', c.ttyIo); } catch (e) {
     c.err(String(e.message) + '\n');
     return 1;
@@ -247,6 +253,11 @@ async function disconnect(args, io) {
   const c = defaults(io);
   const flags = args.filter((a) => a === '--revoke' || a === '--no-revoke');
   if (flags.length !== args.length || new Set(flags).size > 1) { c.err(USAGE_DISCONNECT); return 2; }
+  if (localOnlyEnv() && !flags.includes('--no-revoke')) {
+    // Only the local copy can be removed without a request: --no-revoke does exactly that.
+    c.err('ZN_LOCAL_ONLY is set, so nothing is sent to usezn.com and the key cannot be revoked from here. Run `zn-gate disconnect --no-revoke` to only remove the local copy.\n');
+    return 1;
+  }
   try { c.tty.requireHuman('zn-gate disconnect', c.ttyIo); } catch (e) {
     // Nothing is removed and nothing is revoked without a person at the terminal.
     c.err(String(e.message) + '\n'

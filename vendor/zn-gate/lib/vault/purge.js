@@ -78,6 +78,7 @@ function lstatOf(f) {
 function targets(opts) {
   const p = store.paths(opts);
   const vaultSt = lstatOf(p.vaultDir);
+  // True when `vault` is a link or a plain file instead of a folder (it is deleted as such, never followed).
   const vaultLink = !!(vaultSt && !vaultSt.isDirectory());
   const files = reset.vaultFiles(opts)
     .filter((f) => !vaultLink || path.dirname(f.src) !== p.vaultDir)
@@ -125,11 +126,17 @@ function targets(opts) {
   try { if (fs.lstatSync(fails).isFile()) files.push({ path: fails, kind: 'failed-unlock counter' }); } catch (err) { /* none */ }
   let backend = null;
   let probe = null;
+  // What is known about keychain.json: 'unknown' (no real vault folder), 'absent', 'ok' or 'damaged'.
+  let meta = 'unknown';
   // keychain.json is read only from a real vault folder, never through a link. When it is damaged, ask the system backends.
   if (vaultSt && vaultSt.isDirectory()) {
-    try { const m = keychain.readMeta(opts); backend = m && m.backend; } catch (err) { probe = probeNative(); }
+    try {
+      const m = keychain.readMeta(opts);
+      backend = m && m.backend;
+      meta = m ? 'ok' : 'absent';
+    } catch (err) { meta = 'damaged'; probe = probeNative(); }
   }
-  return { files, dirs: dirs.sort((a, b) => b.length - a.length), backend, probe };
+  return { files, dirs: dirs.sort((a, b) => b.length - a.length), backend, probe, vaultLink, meta };
 }
 
 /** Is the folder holding this file inside the zn folder, once links are resolved? */
@@ -170,12 +177,22 @@ async function removeAll(opts) {
   const home = store.paths(opts).home;
   for (const f of t.files) (unlinkGone(f.path, home) ? removed : left).push(f.path);
   let key = 'none';
+  let keyReason = null;
   if (left.length) {
     key = t.backend && t.backend !== 'passphrase' ? 'kept' : 'none';
   } else if (t.backend && t.backend !== 'passphrase') {
     // Name the backend: the settings file that says which one is already gone.
-    try { await keychain.deleteIdentity(Object.assign({}, opts, { backend: t.backend })); } catch (err) { /* checked below */ }
+    let delError = null;
+    try { await keychain.deleteIdentity(Object.assign({}, opts, { backend: t.backend })); } catch (err) {
+      delError = err && err.message ? err.message : String(err);
+    }
     try { key = keychain._native[t.backend].load() === null ? 'removed' : 'left'; } catch (err) { key = 'unconfirmed'; }
+    // An error from the delete is reported according to what the check afterwards shows.
+    if (delError) {
+      if (key === 'removed') keyReason = 'the ' + t.backend + ' keychain reported an error (' + delError + '), but the vault key entry is gone.';
+      else if (key === 'left') keyReason = 'the ' + t.backend + ' keychain entry could not be removed (' + delError + ').';
+      else keyReason = 'zn could not confirm whether the ' + t.backend + ' keychain entry was removed (' + delError + ').';
+    }
   }
   const p = store.paths(opts);
   for (const d of t.dirs) { try { fs.rmdirSync(d); } catch (err) { /* checked below */ } }
@@ -183,7 +200,16 @@ async function removeAll(opts) {
   // Look again: what is still on disk counts, whatever each call said.
   for (const f of targets(opts).files) if (!left.includes(f.path)) left.push(f.path);
   for (const d of t.dirs) if (fs.existsSync(d) && !left.includes(d)) left.push(d);
-  return { removed: removed.filter((f) => !left.includes(f)), left, key, backend: t.backend, probe: t.probe };
+  // No backend known: say why no keychain entry was looked for, from what targets() saw before the
+  // files went. Read-only: nothing is deleted here, and never through a vault link.
+  if (!left.length && !t.backend && !t.vaultLink) {
+    if (t.meta === 'absent') {
+      keyReason = 'no keychain.json in this vault, so no keychain entry was looked for or deleted (it may belong to another vault).';
+    } else if (t.meta === 'damaged' && !t.probe) {
+      keyReason = 'zn could not read the keychain settings (keychain.json was damaged), so no keychain entry was looked for or deleted. A "zn" entry may remain in your system keychain; remove it by hand if you use no other vault.';
+    }
+  }
+  return { removed: removed.filter((f) => !left.includes(f)), left, key, backend: t.backend, probe: t.probe, keyReason };
 }
 
 /** The sentence for a key that is not confirmed gone, or null. */
@@ -245,10 +271,12 @@ async function purgeVault(opts, io) {
       out('Delete them by hand (or fix their permissions) and run `' + zn('vault purge') + '` again.');
     }
     if (problem) out(problem);
+    if (r.keyReason && r.backend) out('Keychain: ' + r.keyReason);
     return 1;
   }
   try { reset.clearUnlockFailures(o); } catch (err) { /* none */ }
   out('Purged: ' + r.removed.length + ' files deleted, and a new check found none left. Run `' + zn('unlock') + '` to create a new vault.');
+  if (r.keyReason) out('Keychain: ' + r.keyReason);
   const note = keyNote(r);
   if (note) out(note);
   return 0;

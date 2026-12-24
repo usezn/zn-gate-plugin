@@ -19,6 +19,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { outsideRel } = require('../path-outside');
 
 const VERSION = 1;
 const DEFAULT_MAX_SECONDS = 120;
@@ -143,6 +144,22 @@ function realDirBelow(base, parts) {
 }
 
 /**
+ * The first link on the way down `parts` below `base` (the link itself, not followed), or null. Used to say which
+ * folder is a link when the walk stops there, so a link in the middle of the path is not reported as not-found.
+ */
+function firstLinkBelow(base, parts) {
+  let cur = base;
+  for (const p of parts) {
+    cur = path.join(cur, p);
+    const st = lstatOrNull(cur);
+    if (!st) return null;
+    if (st.isSymbolicLink()) return cur;
+    if (!st.isDirectory()) return null;
+  }
+  return null;
+}
+
+/**
  * The agent's config folder: the one the environment names, wherever it points (the user chose it), or the
  * default below home. { parts } when it is below home (walked level by level, no link followed), { abs } when
  * the environment names a folder outside home (the folder itself must be a real folder, not a link).
@@ -152,7 +169,7 @@ function configDir(agent, home, env) {
   if (named && typeof named === 'string') {
     const abs = path.resolve(named);
     const rel = path.relative(home, abs);
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return { parts: rel.split(path.sep) };
+    if (rel && !outsideRel(rel)) return { parts: rel.split(path.sep) };
     return { abs };
   }
   return { parts: agent.defaultDir };
@@ -160,7 +177,7 @@ function configDir(agent, home, env) {
 
 function display(home, abs) {
   const rel = path.relative(home, abs);
-  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return clean('~/' + rel.split(path.sep).join('/'));
+  if (rel && !outsideRel(rel)) return clean('~/' + rel.split(path.sep).join('/'));
   return clean(abs);
 }
 
@@ -210,8 +227,13 @@ function collect(agent, home, env, skipped, limit) {
   }
   if (!base) {
     // The folder itself being a link is said, so a user is not told "nothing found" for a folder that exists.
-    const st = lstatOrNull(basePath);
-    if (st && st.isSymbolicLink()) skipped.push({ agent: agent.id, file: display(home, basePath), reason: 'symlink' });
+    if (c.parts) {
+      const link = firstLinkBelow(home, c.parts);
+      if (link) skipped.push({ agent: agent.id, file: display(home, link), reason: 'symlink' });
+    } else {
+      const st = lstatOrNull(basePath);
+      if (st && st.isSymbolicLink()) skipped.push({ agent: agent.id, file: display(home, basePath), reason: 'symlink' });
+    }
     return { base: null, files: [] };
   }
   const files = [];

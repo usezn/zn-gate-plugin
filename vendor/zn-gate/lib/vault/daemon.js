@@ -47,6 +47,7 @@ const exe = require('../exe');
 const { makeTeamOps } = require('../team/daemon-ops');
 const { CODES, znError } = require('../errors');
 const messages = require('../messages');
+const { teamStrictNote } = require('../team/effective');
 
 const PROTOCOL = 1;
 const DEFAULT_TTL_MS = 8 * 3600 * 1000;
@@ -372,8 +373,25 @@ function chainStatus(state, opts) {
   try {
     r = audit.verify({ file, key: Buffer.from(secrets.auditKey, 'hex'), checkpoint: secrets.auditHead, hash: true });
   } catch (err) {
-    // An IO error is not evidence of tampering: report it, keep the checkpoint, store no mark.
-    return { ok: false, records: 0, readError: true, error: readErrorText(err) };
+    if (audit.isReadError(err)) {
+      // A transient IO error is not evidence of tampering: report it, keep the checkpoint, store no mark.
+      // The error itself is kept off the wire (not enumerable) for callers that must classify it.
+      const res = { ok: false, records: 0, readError: true, error: readErrorText(err) };
+      Object.defineProperty(res, 'cause', { value: err, enumerable: false });
+      return res;
+    }
+    // Anything else (a permission change, a log that is not a regular file, content that does not
+    // parse) is a tamper finding: the mark is stored, and the chain was not checked.
+    recordTamper(state, 'the audit log cannot be read' + codeSuffix(err), null);
+    const res = {
+      ok: false,
+      records: 0,
+      tampered: true,
+      reason: secrets.auditTamper.reason,
+      error: 'the audit log was changed behind the vault (noticed ' + secrets.auditTamper.at + '): ' + secrets.auditTamper.reason,
+    };
+    Object.defineProperty(res, 'unchecked', { value: true, enumerable: false });
+    return res;
   }
   if (!r.ok) {
     recordTamper(state, r.error + (r.line ? ' (record ' + r.line + ')' : ''), null);
@@ -387,25 +405,66 @@ function chainStatus(state, opts) {
   return r;
 }
 
+/* A write refused because of a transient read error of the log (not a tamper finding).
+ * Only for errors where audit.isReadError() is true: callers trust the readError flag. */
+function readRefusal(message) {
+  const err = znError(CODES.POLICY_DENIED, message);
+  err.readError = true;
+  return err;
+}
+
+/* A write refused because the log could not be checked and that is a tamper finding. */
+function tamperRefusal(text) {
+  return znError(CODES.POLICY_DENIED, text + '. Nothing was written past it. Next step: keep a copy of ~/.zn/audit.jsonl as evidence; after looking into the change, run zn vault verify --acknowledge in your own terminal to accept the log as it is now, or see zn vault reset to start a new log on purpose.');
+}
+
+/* A refusal caused by a transient read error of the log (not a tamper finding). */
+function isTransientRefusal(err) {
+  return !!err && (err.readError === true || audit.isReadError(err));
+}
+
+function codeSuffix(err) {
+  return err && typeof err.code === 'string' && /^E[A-Z]+$/.test(err.code) ? ' (' + err.code + ')' : '';
+}
+
 /* Every audit write goes through here: the in-memory head must be the last
  * record in the file before the daemon appends, and the whole chain must
  * verify (a change in the middle of the log is not seen by the head alone);
  * if not, the checkpoint stays and the tamper mark is stored. */
-function appendChecked(state, event, extra) {
+/* events: one audit event, or an array with the events of one change (see audit.append). Returns the last record. */
+function appendChecked(state, events, extra) {
   const secrets = state.secrets;
   if (!secrets) throw znError(CODES.LOCKED, 'vault locked');
   const file = state.paths.auditFile;
-  if (!secrets.auditTamper) {
+  // A log that already carries a tamper mark failed a check: nothing is appended past it, whatever the write
+  // (a retry of the refused write included). The mark stays in secrets.age until the user accepts the log on
+  // purpose (auditAcknowledge clears the mark before it writes its own record) or starts a new log.
+  if (secrets.auditTamper) {
+    throw tamperRefusal('the audit log was changed behind the vault (noticed ' + secrets.auditTamper.at + '): ' + secrets.auditTamper.reason);
+  }
+  {
     const h = audit.checkHead(file, secrets.auditHead);
-    if (!h.ok) recordTamper(state, h.reason, h.found);
-    else {
-      chainStatus(state);
+    // A transient read error is not tampering: store no mark, but write nothing past a head that was not checked.
+    if (h.readError) throw readRefusal(readErrorText(h.error));
+    // A failed head check (last record changed, replaced, or removed) is a finding: store the mark and refuse the write.
+    if (!h.ok) {
+      recordTamper(state, h.reason, h.found);
+      throw tamperRefusal('the audit log was changed behind the vault: ' + h.reason);
+    }
+    {
+      const c = chainStatus(state);
+      // The whole chain could not be read: nothing is appended past a log that was not checked.
+      // A transient IO error stores no mark; anything else was stored as a tamper finding.
+      if (c.readError) throw readRefusal(c.error);
+      // Any failed verification (a record changed in the middle with the tail intact, a hole, a bad MAC)
+      // refuses the write; the tamper mark was stored by chainStatus.
+      if (c.unchecked || c.ok === false) throw tamperRefusal(c.error);
     }
   }
   if (state.opts && typeof state.opts._afterChainCheck === 'function') state.opts._afterChainCheck(); // test seam
   state.dirtySecrets = true;
-  const rec = audit.append(event, Object.assign({ file, key: Buffer.from(secrets.auditKey, 'hex') }, extra));
-  if (!secrets.auditTamper) secrets.auditHead = { seq: rec.seq, mac: rec.mac };
+  const rec = audit.append(events, Object.assign({ file, key: Buffer.from(secrets.auditKey, 'hex') }, extra));
+  secrets.auditHead = { seq: rec.seq, mac: rec.mac };
   // Never vouch for the file from a stat taken after our own write: a change made as the file grew
   // would be folded in. The next read, export or upload checks the whole chain again.
   state.chainCache = null;
@@ -416,6 +475,13 @@ function makeOps(state, ctl) {
   const auditFile = state.paths.auditFile;
   const channel = ctl.channel;
 
+  /* The refusal record of a declined or failed confirmation. A log with a tamper mark takes no record
+   * (appendChecked would refuse it), and the caller's own refusal still tells the user what happened. */
+  function writeRefusalAudit(event) {
+    if (state.secrets && state.secrets.auditTamper) return;
+    writeAudit(event);
+  }
+
   /* Ask the user on the daemon's own channel. Resolves true or throws. */
   async function confirmOutOfBand(req, auditEvent) {
     let ok = false;
@@ -424,11 +490,11 @@ function makeOps(state, ctl) {
     try {
       ok = await channel.confirm(req);
     } catch (err) {
-      writeAudit(Object.assign({}, auditEvent, { decision: 'deny', reason: err && err.noChannel ? 'no_confirmation_channel' : 'confirmation_failed' }));
+      writeRefusalAudit(Object.assign({}, auditEvent, { decision: 'deny', reason: err && err.noChannel ? 'no_confirmation_channel' : 'confirmation_failed' }));
       throw znError(CODES.POLICY_DENIED, String((err && err.message) || 'confirmation failed').slice(0, 300) + '. Next step: try again; if it keeps failing, check the zn confirmation prompt, or, if you are an agent, ask the user to check it.');
     }
     if (ok !== true) {
-      writeAudit(Object.assign({}, auditEvent, { decision: 'deny', reason: 'declined_by_user' }));
+      writeRefusalAudit(Object.assign({}, auditEvent, { decision: 'deny', reason: 'declined_by_user' }));
       throw znError(CODES.POLICY_DENIED, 'declined by the user. Next step: nothing was changed. Do not retry the same request; finish the task another way.');
     }
     return true;
@@ -436,8 +502,8 @@ function makeOps(state, ctl) {
 
   /* Synchronous on purpose: audit.append is synchronous file I/O, so two
    * appends can never interleave and break the chain. */
-  function writeAudit(event) {
-    return appendChecked(state, event, { knownValues: state.knownValues() });
+  function writeAudit(...events) {
+    return appendChecked(state, events.length === 1 ? events[0] : events, { knownValues: state.knownValues() });
   }
 
   const team = makeTeamOps({ state, writeAudit, verifyChain: () => chainStatus(state), confirmOutOfBand, fetchImpl: ctl.fetchImpl, isClosed: () => Boolean(ctl.closed) });
@@ -451,9 +517,10 @@ function makeOps(state, ctl) {
     const who = String(o.agent) + '\0' + String(o.tool);
     const now = Date.now();
     if (maskAudited.has(who) && now - maskAudited.get(who) < MASK_AUDIT_EVERY_MS) return;
+    writeAudit({ mode: 'resolve', agent: o.agent, tool: o.tool, decision: 'allow', reason: 'mask_text' });
+    // Only after the record: a refused append must not let the next calls through without one.
     if (maskAudited.size > 256) maskAudited.clear();
     maskAudited.set(who, now);
-    writeAudit({ mode: 'resolve', agent: o.agent, tool: o.tool, decision: 'allow', reason: 'mask_text' });
   }
 
   /* The matcher over every value the masker looks for in one project: the stored secrets (backups are whole files, not
@@ -519,9 +586,11 @@ function makeOps(state, ctl) {
     const agentId = typeof o.agent === 'string' && AGENT_IDS.includes(o.agent) ? o.agent : null;
     const trusted = purpose === 'http' && o.agentTrusted === true && agentId !== null;
     const [eff] = await team.effectiveList([localOf(inner, s)], agentId, trusted);
+    // Strict mode reached because the organization's Team subscription ended: say so and who to ask.
+    const strictNote = teamStrictNote(eff);
     if (eff && eff.deny) {
       if (eff.denyReason === 'policy:org_invalid') return refuse('policy:org_invalid', 'secret ' + inner + ' is blocked: ' + messages.TEAM_POLICY_UNVERIFIED);
-      return refuse('policy:org_deny', 'secret ' + inner + ' is blocked by your organization policy. Next step: do not use this secret here. If the task needs it, review the organization policy, or, if you are an agent, ask the user.');
+      return refuse('policy:org_deny', 'secret ' + inner + ' is blocked by your organization policy. Next step: do not use this secret here. If the task needs it, review the organization policy, or, if you are an agent, ask the user.' + strictNote);
     }
     const meta = eff || localOf(inner, s);
     if (purpose === 'run') {
@@ -548,7 +617,7 @@ function makeOps(state, ctl) {
       }
       const host = typeof o.host === 'string' ? o.host : '';
       if (!markers.hostAllowed(meta.allowHosts, host)) {
-        return refuse('policy:http:host', 'secret ' + inner + ' may not be sent to ' + (host || 'an unnamed host') + '. Next step: the user can allow the host with zn secret allow.');
+        return refuse('policy:http:host', 'secret ' + inner + ' may not be sent to ' + (host || 'an unnamed host') + '. Next step: the user can allow the host with zn secret allow.' + strictNote);
       }
       const allowIn = Array.isArray(meta.allowIn) ? meta.allowIn : ['header'];
       const where = Array.isArray(o.placements) && o.placements.every((p) => ALLOW_IN.includes(p)) ? o.placements : null;
@@ -556,9 +625,10 @@ function makeOps(state, ctl) {
         return refuse('policy:http:placement', 'secret ' + inner + ' may only be sent where its settings allow (' + allowIn.join(', ') + '). Next step: the user can widen it with zn secret allow --in.');
       }
     }
+    // The audit record comes first: a refused append leaves the vault as it was.
+    await writeAudit({ secret: inner, mode: 'resolve', agent: o.agent, tool: o.tool, decision: 'allow', reason: purpose });
     s.lastUsed = new Date().toISOString();
     state.dirtySecrets = true;
-    await writeAudit({ secret: inner, mode: 'resolve', agent: o.agent, tool: o.tool, decision: 'allow', reason: purpose });
     return s.value;
   }
 
@@ -624,6 +694,7 @@ function makeOps(state, ctl) {
       if (BROKER_PURPOSES.includes(purpose)) return resolveFor(project, inner, purpose, o);
       let value = null;
       let org = null;
+      let used = null; // the stored secret whose use is noted once the audit record is written
       const agentId = typeof o.agent === 'string' ? o.agent : null;
       const asLocal = localOf;
       // names: the stored secrets the policy blocks (for a detected token, the
@@ -668,9 +739,11 @@ function makeOps(state, ctl) {
           if (eff && !['env', 'file'].includes(eff.mode) && dest === 'write_ignored') return refuse('policy:proxy_mode', PROXY_NOT_RESTORED);
           if (eff && eff.warn === true) org = { warn: true, warnReason: eff.warnReason };
         }
-        if (s) { value = s.value; s.lastUsed = new Date().toISOString(); state.dirtySecrets = true; }
+        if (s) { value = s.value; used = s; }
       }
+      // The audit record comes first: a refused append leaves the vault as it was.
       await writeAudit({ secret: inner, mode: 'resolve', agent: o.agent, tool: o.tool, decision: value === null ? 'deny' : 'allow', reason: value === null ? 'not_found' : (dest || purpose) });
+      if (used) { used.lastUsed = new Date().toISOString(); state.dirtySecrets = true; }
       // withPolicy: {value, policy, deny?, warn?, warnReason?, warnName?} instead of the bare value.
       return o.withPolicy === true ? Object.assign({ value, policy: RESOLVE_POLICY_VERSION }, value === null ? null : org) : value;
     },
@@ -690,9 +763,11 @@ function makeOps(state, ctl) {
         // The same value again is not a new secret: it keeps its generation and its approvals.
         const sameValue = !!prev && typeof prev.generation === 'string' && prev.generation !== '' && prev.value === value;
         const generation = sameValue ? prev.generation : newGeneration();
-        if (!sameValue) dropApprovalsOf(secrets, n);
-        secrets.secrets[n] = Object.assign(cleanMeta(meta), { value, generation, created: prev ? prev.created : new Date().toISOString(), lastUsed: prev ? prev.lastUsed : null });
+        const entry = Object.assign(cleanMeta(meta), { value, generation, created: prev ? prev.created : new Date().toISOString(), lastUsed: prev ? prev.lastUsed : null });
+        // The audit record comes first: a refused append leaves the vault as it was.
         await writeAudit({ secret: n, mode: 'set', decision: 'allow', reason: prev ? 'updated' : 'created' });
+        if (!sameValue) dropApprovalsOf(secrets, n);
+        secrets.secrets[n] = entry;
         await state.saveSecrets();
         return true;
       });
@@ -731,9 +806,11 @@ function makeOps(state, ctl) {
         if (!prev) throw znError(CODES.NOT_FOUND, 'no secret named ' + n + '. Next step: check the name for a typo; if the secret is missing, save it with zn secret set ' + n + ' in your own terminal, or, if you are an agent, ask the user to do it.');
         const merged = proposed(prev);
         if (widening(prev, merged).some((x) => !adds.includes(x))) throw znError(CODES.POLICY_DENIED, 'the policy changed while waiting for confirmation; try again. Next step: run the request again.');
-        secrets.secrets[n] = Object.assign(merged, { value: prev.value, created: prev.created, lastUsed: prev.lastUsed || null });
-        if (prev.generation) secrets.secrets[n].generation = prev.generation;
+        const entry = Object.assign(merged, { value: prev.value, created: prev.created, lastUsed: prev.lastUsed || null });
+        if (prev.generation) entry.generation = prev.generation;
+        // The audit record comes first: a refused append leaves the vault as it was.
         writeAudit({ secret: n, mode: 'set', decision: 'allow', reason: adds.length ? 'policy_widened_confirmed' : 'policy_updated' });
+        secrets.secrets[n] = entry;
         await state.saveSecrets();
         return true;
       });
@@ -814,10 +891,12 @@ function makeOps(state, ctl) {
         const current = secrets.secrets[String(secret)];
         if (!current) throw znError(CODES.NOT_FOUND, 'no secret named ' + secret + '. Next step: check the name for a typo; if the secret is missing, save it with zn secret set ' + secret + ' in your own terminal, or, if you are an agent, ask the user to do it.');
         if ((current.generation || null) !== generationAsked) throw znError(CODES.POLICY_DENIED, 'the secret changed while waiting for confirmation. Next step: run the command again.');
-        if (!current.generation) current.generation = newGeneration();
-        if (!secrets.approvals || typeof secrets.approvals !== 'object') secrets.approvals = {};
-        secrets.approvals[key] = { ts: new Date().toISOString(), exe: exePath, fp, gen: current.generation };
+        const gen = current.generation || newGeneration();
+        // The audit record comes first: a refused append leaves the vault as it was.
         writeAudit({ secret: String(secret), mode: 'env', argv0, decision: 'ask:yes', reason: changed ? 'changed_exe_reapproved' : 'first_use_approved' });
+        current.generation = gen;
+        if (!secrets.approvals || typeof secrets.approvals !== 'object') secrets.approvals = {};
+        secrets.approvals[key] = { ts: new Date().toISOString(), exe: exePath, fp, gen };
         await state.saveSecrets();
         return true;
       });
@@ -876,6 +955,7 @@ function makeOps(state, ctl) {
 
     teamJoin: team.teamJoin,
     teamLeave: team.teamLeave,
+    teamStatusReport: team.teamStatusReport,
     teamInfo: team.teamInfo,
     teamHookInfo: team.teamHookInfo,
     teamChangeShown: team.teamChangeShown,
@@ -887,9 +967,10 @@ function makeOps(state, ctl) {
       return state.serial(async () => {
         const secrets = await state.loadSecrets();
         if (!Object.prototype.hasOwnProperty.call(secrets.secrets, n)) return false;
+        // The audit record comes first: a refused append leaves the vault as it was.
+        await writeAudit({ secret: n, mode: 'remove', decision: 'allow' });
         delete secrets.secrets[n];
         dropApprovalsOf(secrets, n);
-        await writeAudit({ secret: n, mode: 'remove', decision: 'allow' });
         await state.saveSecrets();
         return true;
       });
@@ -939,9 +1020,11 @@ function makeOps(state, ctl) {
         const secrets = await state.loadSecrets();
         if (secrets.secrets[n]) throw znError(CODES.POLICY_DENIED, n + ' already exists. Next step: pick another name.');
         // A new secret gets its own generation, as setSecret gives one: an approval never carries over from an older secret of that name.
-        dropApprovalsOf(secrets, n);
-        secrets.secrets[n] = Object.assign(cleanMeta(meta), { value, generation: newGeneration(), created: new Date().toISOString(), lastUsed: null });
+        const entry = Object.assign(cleanMeta(meta), { value, generation: newGeneration(), created: new Date().toISOString(), lastUsed: null });
+        // The audit record comes first: a refused append leaves the vault as it was.
         await writeAudit({ secret: n, mode: 'set', decision: 'allow', reason: 'adopted' });
+        dropApprovalsOf(secrets, n);
+        secrets.secrets[n] = entry;
         await state.saveSecrets();
         return true;
       });
@@ -1002,8 +1085,10 @@ function makeOps(state, ctl) {
       try {
         r = audit.verify({ file: auditFile, key: Buffer.from(secrets.auditKey, 'hex'), checkpoint: secrets.auditHead });
       } catch (err) {
-        if (secrets.auditTamper) r = { ok: false, records: 0 };
-        else return { ok: false, records: 0, readError: true, error: readErrorText(err) };
+        // Only a transient IO error is a read error; anything else is a tamper finding.
+        if (!secrets.auditTamper && audit.isReadError(err)) return { ok: false, records: 0, readError: true, error: readErrorText(err) };
+        if (!secrets.auditTamper) recordTamper(state, 'the audit log cannot be read' + codeSuffix(err), null);
+        r = { ok: false, records: 0 };
       }
       if (!r.ok && !secrets.auditTamper) recordTamper(state, r.error + (r.line ? ' (record ' + r.line + ')' : ''), null);
       const t = secrets.auditTamper;
@@ -1059,10 +1144,21 @@ function makeOps(state, ctl) {
           throw znError(CODES.POLICY_DENIED, 'the audit log does not verify on its own (' + chain.error + '), so it cannot be accepted. Next step: keep a copy of ~/.zn/audit.jsonl as evidence; to start a new log on purpose, see zn vault reset.');
         }
         const last = audit.lastRecord(auditFile);
+        // The mark and the old checkpoint come back if the acknowledgement record cannot be written (a
+        // transient read error included): a cleared mark is never kept without its own record.
+        const prevHead = cur.auditHead;
+        const prevTamper = cur.auditTamper;
         cur.auditHead = last ? { seq: last.seq, mac: last.mac } : null;
         delete cur.auditTamper;
         state.chainCache = null;
-        appendChecked(state, { decision: 'warn', reason: 'audit_tamper_acknowledged' }, {});
+        try {
+          appendChecked(state, { decision: 'warn', reason: 'audit_tamper_acknowledged' }, {});
+        } catch (err) {
+          cur.auditHead = prevHead;
+          cur.auditTamper = prevTamper;
+          state.chainCache = null;
+          throw err;
+        }
         await state.saveSecrets();
         return { ok: true, cleared: true };
       });
@@ -1159,7 +1255,7 @@ async function serve(opts) {
   if (teamTimer) teamTimer.unref();
   if (teamFirst) teamFirst.unref();
 
-  async function shutdown(reason) {
+  async function shutdown(reason, shutOpts) {
     if (closed) return;
     closed = true;
     ctl.closed = true;
@@ -1168,19 +1264,26 @@ async function serve(opts) {
     if (teamTimer) clearInterval(teamTimer);
     if (teamFirst) clearTimeout(teamFirst);
     if (idleTimer) clearTimeout(idleTimer);
+    // noRecord: a start refused because the log could not be read (its head was never checked).
+    const noRecord = Boolean(shutOpts && shutOpts.noRecord);
     try {
       await state.serial(async () => {
         if (state.secrets) {
           try {
-            appendChecked(state, { mode: reason === 'lock' ? 'lock' : 'expire', decision: 'allow', reason }, {});
+            // Nothing is appended past a head that was not checked or a log that failed a check (marked).
+            if (!noRecord) appendChecked(state, { mode: reason === 'lock' ? 'lock' : 'expire', decision: 'allow', reason }, {});
           } finally {
-            await state.saveSecrets();
+            // A refused start changed nothing that must be kept: secrets.age is left as it was loaded
+            // (the audit checkpoint and any tail adoption are worked out again from the log at the next start).
+            if (!noRecord) await state.saveSecrets();
           }
         }
       });
     } catch (err) { /* best effort */ }
+    // Always, noRecord included: no decrypted secret or session key stays in a closed daemon.
     state.drop();
     sessionKey.fill(0);
+    if (typeof o._afterShutdown === 'function') o._afterShutdown({ state, sessionKey }); // test seam
     for (const s of sockets) s.destroy();
     try { fs.unlinkSync(ep.keyFile); } catch (err) { /* ignore */ }
     await new Promise((resolve) => server.close(() => resolve()));
@@ -1278,35 +1381,75 @@ async function serve(opts) {
     assertPrivateEndpoint(ep, true);
   } catch (err) { await shutdown('lock'); throw err; }
   let unlockFailure = null;
+  let readFailure = null;
   let adoptedRecords = 0;
+  let checkpointBefore = null; // the checkpoint an adoption replaces, until its record is written
+  let adoptionUnrecorded = false;
   await state.serial(async () => {
     // Check the log against the vault's checkpoint BEFORE the unlock record is
     // written: that record would otherwise continue from whatever tail is there.
     try {
       const pre = chainStatus(state, { force: true });
-      // A failed check has stored the tamper mark (chainStatus).
-      if (pre.ok && !state.secrets.auditTamper) {
+      // A failed check has stored the tamper mark (chainStatus), a log that could not be read for a
+      // reason other than a transient IO error (a directory or a pipe at the log path, a permission
+      // change) included. A transient IO error stops the start without a mark.
+      if (pre.readError) {
+        readFailure = pre.cause;
+      } else if (pre.ok && !state.secrets.auditTamper) {
         // The log verifies and carries the checkpoint record. Records after it were written
         // before a crash or a restored secrets.age could save the newer checkpoint: adopt them.
         const tail = audit.lastRecord(state.paths.auditFile);
         const prior = state.secrets.auditHead;
-        if (tail && prior && Number.isInteger(tail.seq) && tail.seq > prior.seq) adoptedRecords = tail.seq - prior.seq;
+        if (tail && prior && Number.isInteger(tail.seq) && tail.seq > prior.seq) {
+          adoptedRecords = tail.seq - prior.seq;
+          checkpointBefore = prior;
+        }
         if (tail) state.secrets.auditHead = { seq: tail.seq, mac: tail.mac };
       }
     } catch (err) {
-      recordTamper(state, 'the audit log cannot be read', null);
+      // A transient read error is not a finding, but the head was not checked: the start stops below.
+      // Anything else may come from the content of the log and stores the tamper mark.
+      if (audit.isReadError(err)) readFailure = err;
+      else recordTamper(state, 'the audit log cannot be read' + codeSuffix(err), null);
     }
     try {
-      // Make every adoption visible in the log: those records were written but never checkpointed.
-      if (adoptedRecords > 0) appendChecked(state, { mode: 'unlock', decision: 'warn', reason: 'audit_tail_adopted_after_unclean_shutdown:' + adoptedRecords }, {});
-      appendChecked(state, { mode: 'unlock', decision: 'allow', reason: 'ttl:' + Math.round(ttlMs / 60000) + 'm' }, {});
+      // Nothing is appended past a head that could not be checked (and the tail was not adopted).
+      if (readFailure) throw readRefusal(readErrorText(readFailure));
+      // A log with a tamper mark gets no unlock record (nothing is appended past it); the vault still
+      // starts so that the user can look into the change and accept the log (zn vault verify --acknowledge).
+      // Every ordinary write stays refused until then (appendChecked).
+      if (!state.secrets.auditTamper) {
+        // Make every adoption visible in the log: those records were written but never checkpointed.
+        if (adoptedRecords > 0) {
+          appendChecked(state, { mode: 'unlock', decision: 'warn', reason: 'audit_tail_adopted_after_unclean_shutdown:' + adoptedRecords }, {});
+          checkpointBefore = null;
+        }
+        appendChecked(state, { mode: 'unlock', decision: 'allow', reason: 'ttl:' + Math.round(ttlMs / 60000) + 'm' }, {});
+      }
     } catch (err) {
       unlockFailure = err;
+      // No record of the adoption, no adoption: the checkpoint goes back. Unless a tamper mark was stored (which has to
+      // be saved), nothing is written, so that the next start finds the same tail and records it.
+      if (checkpointBefore) {
+        state.secrets.auditHead = checkpointBefore;
+        adoptionUnrecorded = !state.secrets.auditTamper;
+      }
     } finally {
-      await state.saveSecrets();
+      // A start refused for a transient read error writes nothing, secrets.age included (see shutdown).
+      if (!adoptionUnrecorded && !isTransientRefusal(unlockFailure)) await state.saveSecrets();
     }
   });
   if (unlockFailure) {
+    if (isTransientRefusal(unlockFailure)) {
+      // A transient read error: no tamper mark, nothing written; the next start tries again.
+      await shutdown('error', { noRecord: true });
+      const msg = unlockFailure.readError ? unlockFailure.message : readErrorText(unlockFailure);
+      throw znError(CODES.LOCKED, msg + ' The vault stays locked until the log can be read.');
+    }
+    if (adoptionUnrecorded) {
+      await shutdown('error', { noRecord: true });
+      throw znError(CODES.LOCKED, 'the audit log cannot be written' + codeSuffix(unlockFailure) + ', so the vault stays locked. Nothing was changed. Next step: check the permissions and free space of ~/.zn/audit.jsonl, then try again.');
+    }
     // The log cannot be continued (its last line is unreadable): do not leave a half-started daemon.
     await shutdown('error');
     throw znError(CODES.LOCKED, 'the audit log cannot be read, so the vault stays locked. The vault keeps a warning about it. Next step: keep a copy of ~/.zn/audit.jsonl as evidence; to start a new log on purpose, see zn vault reset.');

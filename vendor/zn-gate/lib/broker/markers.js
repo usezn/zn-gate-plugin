@@ -12,6 +12,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { outsideRel } = require('../path-outside');
 const os = require('os');
 const exe = require('../exe');
 
@@ -140,7 +141,7 @@ function tempRoots() {
 
 function isInside(child, parent) {
   const rel = path.relative(parent, child);
-  return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (!!rel && !outsideRel(rel));
 }
 
 /**

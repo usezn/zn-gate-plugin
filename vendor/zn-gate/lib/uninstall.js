@@ -8,6 +8,7 @@
  * terminal, exactly like `zn hooks install`) removes it:
  *   - the zn-gate plugin of Claude Code;
  *   - zn's hooks of every agent, for your user and for the current project;
+ *   - zn's hooks in the other projects recorded by `zn hooks install --project` (see lib/project-registry.js);
  *   - MCP servers wrapped by `zn-gate init --wrap-mcp` (the saved copy is put back);
  *   - the vault, only after a second, separate confirmation (default no).
  * .env files that `zn env shadow` filled with markers are never edited: the
@@ -25,17 +26,66 @@ const PLUGIN_ID = 'zn-gate@usezn';
 
 function out(io, line) { io.stdout.write(line + '\n'); }
 
-/* Where zn's hooks sit in one agent's project folder, or null. Reuses the detection of zn-gate check. */
-function projectHooks(spec, cwd, userFile) {
+/* What is in one agent's project hooks file: { state: 'ours', file } (zn's hooks are there), { state: 'none' } (zn
+   knows there are none: no file, or a file without zn's hooks) or { state: 'unknown', why } (the file is there but
+   zn cannot tell: it cannot be read, is not a plain file, or is not valid JSON). Reuses the detection of zn-gate check. */
+function inspectProjectHooks(spec, cwd, userFile) {
   const chk = require('./check')._internal;
   const file = spec.project(cwd);
-  if (path.resolve(file) === path.resolve(userFile)) return null;
+  if (path.resolve(file) === path.resolve(userFile)) return { state: 'none' };
   let text = '';
-  try { if (fs.lstatSync(file).isFile()) text = fs.readFileSync(file, 'utf8'); } catch (_) { return null; }
-  if (spec.id === 'opencode') return require('./agents/opencode').isOurs(file) ? file : null;
+  try {
+    if (!fs.lstatSync(file).isFile()) return { state: 'unknown', why: file + ' is not a plain file' };
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return { state: 'none' };
+    return { state: 'unknown', why: file + ' cannot be read (' + ((err && err.code) || 'error') + ')' };
+  }
+  if (spec.id === 'opencode') return require('./agents/opencode').isOurs(file) ? { state: 'ours', file } : { state: 'none' };
+  if (!text.trim()) return { state: 'none' };
   let tree = null;
-  try { tree = JSON.parse(text.replace(/^\uFEFF/, '')); } catch (_) { return null; }
-  return chk.hookEntries(tree, spec.id).some((e) => chk.parseCommand(e.command, spec.id)) ? file : null;
+  try { tree = JSON.parse(text.replace(/^\uFEFF/, '')); } catch (_) { return { state: 'unknown', why: file + ' is not valid JSON' }; }
+  return chk.hookEntries(tree, spec.id).some((e) => chk.parseCommand(e.command, spec.id)) ? { state: 'ours', file } : { state: 'none' };
+}
+
+/* Where zn's hooks sit in one agent's project folder, or null. */
+function projectHooks(spec, cwd, userFile) {
+  const r = inspectProjectHooks(spec, cwd, userFile);
+  return r.state === 'ours' ? r.file : null;
+}
+
+/* The projects recorded by `zn hooks install --project`, other than the current folder: those that still hold zn's
+   hooks (to clean), those whose folder is gone (reported), those that cannot be inspected (reported, kept in the list,
+   and they make uninstall exit 1), and the entries with nothing left to do (forgotten). Only a confirmed absence is
+   ever forgotten: a folder or file that zn cannot look at (no permission, damaged file) may still hold zn's hooks. */
+function recordedProjects(opts) {
+  const { getAdapter } = require('./agents');
+  const zc = require('./check');
+  const registry = require('./project-registry');
+  const here = path.resolve(opts.cwd);
+  const found = { others: [], unreachable: [], unchecked: [], forget: [] };
+  for (const e of registry.list({ home: opts.home, env: opts.env })) {
+    const spec = zc.AGENTS.find((a) => a.id === e.agent);
+    if (!spec) { found.forget.push(e); continue; }
+    if (path.resolve(e.dir) === here) continue; // the current folder is handled with the user's hooks
+    let isDir = false;
+    try { isDir = fs.statSync(e.dir).isDirectory(); } catch (err) {
+      // Only "not there" means gone. EACCES on a parent folder and the like say nothing about the folder itself.
+      if (!err || (err.code !== 'ENOENT' && err.code !== 'ENOTDIR')) {
+        found.unchecked.push({ ...e, name: spec.name, why: 'the folder cannot be checked (' + ((err && err.code) || 'error') + ')' });
+        continue;
+      }
+    }
+    if (!isDir) { found.unreachable.push({ ...e, name: spec.name, why: 'the folder does not exist any more' }); continue; }
+    let r;
+    try { r = inspectProjectHooks(spec, e.dir, spec.file(getAdapter(e.agent), { home: opts.home, env: opts.env })); } catch (err) {
+      r = { state: 'unknown', why: 'zn could not look for its hooks there (' + ((err && err.message) || 'error') + ')' };
+    }
+    if (r.state === 'ours') found.others.push({ ...e, name: spec.name, file: r.file });
+    else if (r.state === 'unknown') found.unchecked.push({ ...e, name: spec.name, why: r.why });
+    else found.forget.push(e);
+  }
+  return found;
 }
 
 /* .env style files of the project folder that hold zn markers (names only). */
@@ -117,18 +167,33 @@ async function plan(opts = {}) {
   const store = require('./vault/store');
   const purge = require('./vault/purge');
   const found = purge.targets(vaultOpts);
+  const recorded = recordedProjects({ home, env, cwd });
   return {
     agents,
+    otherProjects: recorded.others,
+    unreachable: recorded.unreachable,
+    unchecked: recorded.unchecked,
+    forget: recorded.forget,
     wrapped: wrappedConfigs(opts.envList),
     shadowed: shadowedFiles(cwd),
+    canary: canaryRecorded(vaultOpts, opts, home),
     vault: { exists: found.files.length > 0, home: store.paths(vaultOpts).home, lines: purge.describe(found, vaultOpts) },
     vaultOpts,
     launchers,
   };
 }
 
+/* Whether a canary credentials record exists. Uninstall leaves it (and its file) alone: `canary remove` needs the program. */
+function canaryRecorded(vaultOpts, opts, home) {
+  try {
+    const canary = require('./canary');
+    const reg = canary.readRegistry(opts.home ? canary.dirFor(home) : canary.dirFor());
+    return { exists: reg !== null };
+  } catch (_) { return { exists: false }; }
+}
+
 function isEmpty(p) {
-  return !p.agents.length && !p.wrapped.length && !p.launchers.length && !p.vault.exists && !p.shadowed.length;
+  return !p.agents.length && !(p.otherProjects || []).length && !(p.unreachable || []).length && !(p.unchecked || []).length && !p.wrapped.length && !p.launchers.length && !p.vault.exists && !p.shadowed.length && !(p.canary && p.canary.exists);
 }
 
 function printPlan(p, io) {
@@ -139,7 +204,7 @@ function printPlan(p, io) {
     out(io, 'Nothing from zn-gate was found for your user or this folder.');
     return;
   }
-  if (p.agents.length || p.wrapped.length || p.launchers.length) out(io, 'Will be removed:');
+  if (p.agents.length || (p.otherProjects || []).length || p.wrapped.length || p.launchers.length) out(io, 'Will be removed:');
   for (const a of p.agents) {
     out(io, '  ' + a.name);
     if (a.plugin) out(io, '    - the zn-gate plugin (' + a.plugin + ')');
@@ -150,6 +215,10 @@ function printPlan(p, io) {
     }
     if (a.userHooks) out(io, '    - zn\'s hooks for your user (and its "secrets" MCP server, if listed): ' + a.userHooks);
     if (a.projectHooks) out(io, '    - zn\'s hooks for this project: ' + a.projectHooks);
+  }
+  if ((p.otherProjects || []).length) {
+    out(io, '  zn\'s hooks in other projects (recorded when `zn hooks install --project` was run there)');
+    for (const o of p.otherProjects || []) out(io, '    - ' + o.name + ', project ' + o.dir + ': ' + o.file);
   }
   if (p.launchers.length) {
     out(io, '  zn\'s hook launcher scripts (and their folder, if it ends up empty)');
@@ -163,16 +232,42 @@ function printPlan(p, io) {
         : w.file + (w.unsafe ? ' cannot be restored safely (' + w.unsafe + '), so it is left as it is' : ' has no saved copy, so it is left as it is') + ': remove the "zn-gate shield" wrapping by hand'));
     }
   }
+  if ((p.unreachable || []).length || (p.unchecked || []).length) {
+    out(io, 'Cannot be cleaned (do this yourself if the folder still has zn hooks):');
+    for (const u of [...(p.unreachable || []), ...(p.unchecked || [])]) out(io, '  - could not clean: ' + u.dir + ' (' + u.name + '): ' + u.why + '. ' + manualProject(u.agent));
+  }
   if (p.vault.exists) {
     out(io, 'Asked separately at the end (default no):');
     out(io, '  The vault in ' + p.vault.home + ': your stored secrets. Deleting it cannot be undone.');
     out(io, '  If you say yes, all of this is deleted:');
     for (const l of p.vault.lines) out(io, '    - ' + l);
   }
+  if (p.canary && p.canary.exists) {
+    out(io, 'Not removed by uninstall:');
+    out(io, '  - the canary credentials file and its record. Run `zn-gate canary remove` first (it needs zn-gate), or the file stays where it is.');
+  }
   if (p.shadowed.length) {
     out(io, 'Left alone:');
     for (const f of p.shadowed) out(io, '  - ' + f + ' holds zn markers instead of values. The values are in the vault; run `zn env unshadow` first if you want them back in the file.');
   }
+}
+
+/* The manual way to clean one project, while zn-gate is still installed. */
+function manualProject(agent) {
+  return 'To clean it, open a terminal in that folder and run `zn hooks uninstall ' + agent + ' --project`.';
+}
+
+/* Where each agent keeps zn's hooks inside a project folder (relative names), for the notice about older installs. */
+function projectHookNames() {
+  const names = [];
+  for (const spec of require('./check').AGENTS) {
+    if (spec.id === 'zcode') continue; // ZCode runs no project hooks
+    try {
+      const rel = path.relative(path.resolve('p'), spec.project(path.resolve('p'))).split(path.sep).join('/');
+      if (rel && !rel.startsWith('..') && !names.includes(rel)) names.push(rel);
+    } catch (_) { /* no project file for this agent */ }
+  }
+  return names;
 }
 
 function pluginStep(io) {
@@ -238,7 +333,15 @@ async function run(args, io) {
   if (!io.human) tty.requireHuman('zn-gate uninstall', io);
   let failed = 0;
   const ask = io.confirm || ((q) => tty.confirm(q, { stdin: io.stdin, stderr: io.stderr }));
-  if (p.agents.length || p.wrapped.length || p.launchers.length) {
+  const forgetProjects = (list) => {
+    const registry = require('./project-registry');
+    for (const e of list) registry.remove(e.dir, e.agent, { home: io.home, env: io.env });
+  };
+  // A project zn could not inspect may still hold its hooks: it stays recorded and uninstall exits 1.
+  const unchecked = p.unchecked || [];
+  const uncleaned = p.unreachable.concat(unchecked);
+  failed += unchecked.length;
+  if (p.agents.length || (p.otherProjects || []).length || p.wrapped.length || p.launchers.length) {
     if (!(await ask('Remove what is listed above?'))) { out(io, 'Nothing was changed.'); return 1; }
     // Wrapped MCP first: putting a saved copy back must not undo the hook removal that follows.
     const withBackup = p.wrapped.filter((w) => w.backup);
@@ -259,6 +362,7 @@ async function run(args, io) {
         try {
           const rep = adapter.uninstall({ scope, projectDir: io.cwd, home: io.home, env: io.env, mcp: true, removeLauncher: false });
           out(io, '  ' + a.name + ': removed zn\'s hooks (' + scope + ') in ' + rep.settings + (rep.backup ? ' (copy saved: ' + rep.backup + ')' : ''));
+          if (scope === 'project') forgetProjects([{ dir: io.cwd, agent: a.id }]);
         } catch (err) {
           out(io, '  ' + a.name + ': could not remove the ' + scope + ' hooks: ' + (err && err.message ? err.message : err));
           failed++;
@@ -272,9 +376,21 @@ async function run(args, io) {
         else { out(io, '  ' + a.name + ': the plugin was not removed. Run it yourself: ' + s.manual); failed++; }
       }
     }
+    // Other projects recorded by `zn hooks install --project`: only zn's own entries are removed, as for this folder.
+    for (const o of p.otherProjects || []) {
+      try {
+        const rep = getAdapter(o.agent).uninstall({ scope: 'project', projectDir: o.dir, home: io.home, env: io.env, mcp: true, removeLauncher: false });
+        out(io, '  ' + o.name + ': removed zn\'s hooks (project ' + o.dir + ') in ' + rep.settings + (rep.backup ? ' (copy saved: ' + rep.backup + ')' : ''));
+        forgetProjects([o]);
+      } catch (err) {
+        out(io, '  could not clean: ' + o.dir + ' (' + o.name + '): ' + (err && err.message ? err.message : err) + '. ' + manualProject(o.agent));
+        uncleaned.push({ dir: o.dir, agent: o.agent, name: o.name });
+        failed++;
+      }
+    }
     // Launcher scripts last, once the hooks that call them are gone. One whose hooks could not be removed stays, and so
-    // does one that a hooks file (the user's, or this folder's) still names. zn keeps no list of the other projects of
-    // this machine; the hooks zn writes into a project call `zn` from the PATH, not this script.
+    // does one that a hooks file (the user's, or this folder's) still names. The hooks zn writes into a project call
+    // `zn` from the PATH, not this script, so the other projects do not need it.
     const launcher = require('./agents/launcher');
     const { AGENTS } = require('./check');
     for (const l of p.launchers) {
@@ -347,10 +463,22 @@ async function run(args, io) {
     if (await ask('Delete the vault too? Every secret in it is lost for good.')) { if ((await removeVault(p, io)) === 'failed') failed++; }
     else out(io, 'The vault was kept.');
   }
+  // Entries with nothing left to clean are dropped from zn's list of projects without a question of their own: hooks
+  // confirmed gone, a folder confirmed gone (ENOENT/ENOTDIR only), an agent zn does not know. That is bookkeeping, it
+  // removes nothing from any project, and a person who answered no above has already returned. A project zn could not
+  // inspect is never in these lists: it stays recorded.
+  forgetProjects(p.forget);
+  forgetProjects(p.unreachable);
   out(io, '');
   const zc = require('./check');
   zc.report(await zc.check({ home: io.home, env: io.env, cwd: io.cwd }), (s) => io.stdout.write(s));
   out(io, '');
+  if (uncleaned.length) {
+    out(io, 'Projects that could not be cleaned (their hooks stay and, once zn-gate is removed, block every tool call of the agent there):');
+    for (const u of uncleaned) out(io, '  - could not clean: ' + u.dir + ' (' + u.name + '). ' + manualProject(u.agent));
+  }
+  // zn only knows the projects it recorded. Earlier installs left no record: say how to find them, before the program goes.
+  out(io, 'Projects where you ran `zn hooks install <agent> --project` before zn recorded them are not known to zn, and zn-gate did not look for them. Their hooks are still in the project folder and, once zn-gate is removed, block every tool call of the agent there. Before the last step below, open a terminal in each such project and run `zn hooks uninstall <agent> --project` (the files to look for: ' + projectHookNames().join(', ') + ').');
   if (failed) out(io, 'Not everything was removed: ' + failed + (failed === 1 ? ' step' : ' steps') + ' did not finish (see above). Exit code 1.');
   out(io, 'Last step, to remove the program itself: npm uninstall -g zn-gate');
   return failed ? 1 : 0;

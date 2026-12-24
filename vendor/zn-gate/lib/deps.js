@@ -41,7 +41,12 @@ function loadEngine() {
   return mod;
 }
 
-async function loadVault() {
+/*
+ * The vault client for hooks, the output scrubber, `zn run` and the MCP server: the account's own ~/.zn (accountClient),
+ * because a project can set ZN_HOME for the agent. { environmentHome: true } is for the commands the person runs in a
+ * terminal (zn secret ...): there ZN_HOME moves the vault, as for zn unlock.
+ */
+async function loadVault(opts = {}) {
   let mod;
   try {
     mod = require('./vault/client');
@@ -52,6 +57,7 @@ async function loadVault() {
     }
     throw err;
   }
+  if (!opts.environmentHome && mod && typeof mod.accountClient === 'function') return await mod.accountClient();
   if (mod && typeof mod.createClient === 'function') return await mod.createClient();
   if (mod && typeof mod.connect === 'function') return await mod.connect();
   return mod;

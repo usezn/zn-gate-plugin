@@ -42,7 +42,27 @@ const LOADER_NAMES = [
   'NODE_OPTIONS', 'NODE_PATH', 'NODE_REPL_EXTERNAL_MODULE', 'NODE_V8_COVERAGE',
   'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP', 'PYTHONINSPECT', 'PYTHONUSERBASE', 'PERL5OPT', 'PERL5LIB', 'PERLLIB',
   'RUBYOPT', 'RUBYLIB', 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'BASH_ENV', 'ENV',
+  // Node.js runs the compiled code it finds in the compile cache folder in place of the source it was asked to load, so a hash check
+  // of the source does not cover it; OpenSSL loads its provider libraries from OPENSSL_MODULES.
+  'NODE_COMPILE_CACHE', 'NODE_COMPILE_CACHE_PORTABLE', 'OPENSSL_MODULES',
 ];
+
+// Removed from the environment of the hook only (the launchers and the git the hook runs), not from the programs `zn run` starts, where a
+// user may rely on them. BASH_FUNC_<name>%% (an exported bash function) replaces a command of any bash started as sh, and SHELLOPTS=xtrace
+// with a PS4 holding $(...) runs a command before the first line of the script; BASHOPTS and BASH_XTRACEFD act at the start of the shell
+// too. GIT_* chooses the repository, the configuration and the programs git uses. NODE_ICU_DATA, NODE_REDIRECT_WARNINGS and
+// NODE_PRESERVE_SYMLINKS(_MAIN) change what data Node.js reads, where it writes and how it resolves the files it loads. Kept: the
+// variables named at the top (certificates and proxies), NODE_DISABLE_COMPILE_CACHE (it only turns the cache off), HOME, PATH (filtered
+// to absolute entries by the hook) and the agent's own variables.
+const HOOK_PREFIXES = ['BASH_FUNC_', 'GIT_'];
+const HOOK_NAMES = ['SHELLOPTS', 'BASHOPTS', 'PS4', 'BASH_XTRACEFD', 'NODE_ICU_DATA', 'NODE_REDIRECT_WARNINGS', 'NODE_PRESERVE_SYMLINKS', 'NODE_PRESERVE_SYMLINKS_MAIN'];
+// The git variables the sh launcher unsets by name (it reads no variable list on Linux and macOS): those that choose the repository, its
+// configuration or a program git runs. GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> act only with GIT_CONFIG_COUNT, which is on the list.
+const GIT_NAMES = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE', 'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM', 'GIT_EXEC_PATH', 'GIT_TEMPLATE_DIR', 'GIT_CONFIG',
+  'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS', 'GIT_SSH', 'GIT_SSH_COMMAND',
+  'GIT_ASKPASS', 'GIT_EDITOR', 'GIT_PAGER', 'GIT_EXTERNAL_DIFF', 'GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF'];
+const HOOK_VAR = new RegExp('^(' + HOOK_PREFIXES.join('|') + ')|^(' + HOOK_NAMES.join('|') + ')$', 'i');
 
 // The names are plain (letters, digits and _), so they need no escaping in a regular expression or a shell pattern.
 const LOADER_SOURCE = '^(' + LOADER_PREFIXES.join('|') + ')|^(' + LOADER_NAMES.join('|') + ')$';
@@ -64,6 +84,31 @@ function withoutLoaderVars(env) {
   const out = {};
   for (const [k, v] of Object.entries(env || {})) if (!isLoaderVar(k)) out[k] = v;
   return out;
+}
+
+/** True for a variable the hook launchers remove: a loader variable or one of HOOK_PREFIXES / HOOK_NAMES, in any case. */
+function isHookDropVar(name) {
+  return isLoaderVar(name) || HOOK_VAR.test(String(name));
+}
+
+/**
+ * The first line of the sh launcher, before any command a function could replace (`[`, printf, kill ...). When the shell is bash
+ * (/bin/sh is bash on Amazon Linux, the RHEL family, Arch and in Git Bash), it removes every function the environment exported into it
+ * (BASH_FUNC_<name>%%), compgen first, turns off the trace and stops passing SHELLOPTS and BASHOPTS on (both are read-only in bash, and
+ * a failed unset ends a POSIX shell, so they are only unexported). Only keywords and POSIX special built-ins (case, unset, set, export),
+ * which bash started as sh never lets a function replace, run before that. A trace that was on when the shell started (SHELLOPTS=xtrace
+ * or verbose) may already have run a PS4 command, which nothing in the script can undo: ZN_SHX is then 1 and the launcher refuses to
+ * answer, as for a preloaded library. dash and other shells import no functions and ignore these variables.
+ */
+const SH_SHELL_GUARD = 'ZN_SHX=; case ${BASH_VERSION-} in ?*) case :${SHELLOPTS-}: in *:xtrace:*|*:verbose:*) ZN_SHX=1 ;; esac; ' +
+  'ZN_PX=; case :${SHELLOPTS-}: in *:posix:*) ZN_PX=1 ;; esac; unset -f compgen; set +xv; set -f; ' +
+  'for ZN_V in $(compgen -A function); do unset -f "$ZN_V" 2>/dev/null; done; ' +
+  'set +o posix; for ZN_V in $(compgen -A function); do unset -f "$ZN_V"; done; case $ZN_PX in 1) set -o posix ;; esac; ' +
+  'set +f; export -n SHELLOPTS BASHOPTS; unset ZN_V ZN_PX ;; esac';
+
+/** The line of the sh launcher that unsets the variables of HOOK_NAMES and GIT_NAMES (SHELLOPTS and BASHOPTS are left to SH_SHELL_GUARD). */
+function shHookUnsetLine() {
+  return 'unset ' + [...HOOK_NAMES.filter((n) => n !== 'SHELLOPTS' && n !== 'BASHOPTS'), ...GIT_NAMES].join(' ');
 }
 
 // The names the fast scrub unsets: the list above, the loader variables the launchers refuse (LOADER_PRELOAD) and the other
@@ -106,10 +151,17 @@ function shScrubLines(opts = {}) {
 // The names of the list that make `node <script>` load code on Windows: NODE_OPTIONS (--require, --import), NODE_PATH
 // (where a bare require is looked up) and OPENSSL_CONF (an OpenSSL engine is a DLL). The dynamic loader and C library
 // settings (LD_*, DYLD_*, GCONV_PATH ...) do not exist there; NODE_REPL_EXTERNAL_MODULE acts only when Node.js starts a
-// REPL, and NODE_V8_COVERAGE only names where coverage files go. The Windows launcher is one command line of at most 8191
-// characters, so it carries only these.
-const WINDOWS_NAMES = ['NODE_OPTIONS', 'NODE_PATH', 'OPENSSL_CONF'];
-if (!WINDOWS_NAMES.every((n) => LOADER_NAMES.includes(n))) throw new Error('zn: the Windows loader names must come from the list');
+// REPL, and NODE_V8_COVERAGE only names where coverage files go. NODE_COMPILE_CACHE names a folder whose compiled code Node.js runs
+// in place of the checked source (NODE_COMPILE_CACHE_PORTABLE does nothing without it). The Windows launcher is one command line of at
+// most 8191 characters (the install tests keep a long-path launcher under 7600), so it carries only the Node.js and OpenSSL names.
+// NODE_ENV_NAMES is every NODE_* and OPENSSL_* name that the POSIX scrub removes (LOADER_NAMES) or the launchers drop (HOOK_NAMES:
+// NODE_ICU_DATA, NODE_REDIRECT_WARNINGS, NODE_PRESERVE_SYMLINKS(_MAIN)), taken from those lists. The Windows command carries all of
+// them but WINDOWS_INERT_NAMES: NODE_REPL_EXTERNAL_MODULE acts only when Node.js starts a REPL, NODE_V8_COVERAGE only names where
+// coverage files go, and NODE_COMPILE_CACHE_PORTABLE does nothing without NODE_COMPILE_CACHE, which is removed. Without those
+// three the command stays under the limit; the ZCode script has no such limit and removes all of NODE_ENV_NAMES.
+const NODE_ENV_NAMES = [...new Set([...LOADER_NAMES, ...HOOK_NAMES].filter((n) => /^(NODE|OPENSSL)_/.test(n)))];
+const WINDOWS_INERT_NAMES = ['NODE_REPL_EXTERNAL_MODULE', 'NODE_V8_COVERAGE', 'NODE_COMPILE_CACHE_PORTABLE'];
+const WINDOWS_NAMES = NODE_ENV_NAMES.filter((n) => !WINDOWS_INERT_NAMES.includes(n));
 
 /**
  * PowerShell that removes the loader variables from the process environment before Node.js starts (the children inherit
@@ -117,7 +169,8 @@ if (!WINDOWS_NAMES.every((n) => LOADER_NAMES.includes(n))) throw new Error('zn: 
  * Windows names ignore case, so this also removes node_options.
  */
 function psScrub() {
-  return WINDOWS_NAMES.map((n) => '$env:' + n + '=$null; ').join('');
+  // One loop over the names, not one assignment per name: the command is encoded (UTF-16, base64) and every character counts.
+  return 'foreach ($zv in ' + WINDOWS_NAMES.map((n) => "'" + n + "'").join(',') + ') { [Environment]::SetEnvironmentVariable($zv,$null) } ';
 }
 
 /**
@@ -541,4 +594,29 @@ function shellDotenvWrite(text, isDotenv) {
   return { verdict: null };
 }
 
-module.exports = { isHookStopVar, hookStopAssignedIn, preloadAssignedIn, obscureLoaderKeyIn,preloadNamedIn, loaderNameMentionedIn, shellDotenvWrite, OPAQUE_WRITE, PRELOAD_WRITE_NAMES, SH_UNSET_NAMES, LOADER_LIBPATH, LOADER_PRELOAD, LOADER_PREFIXES, LOADER_NAMES, WINDOWS_NAMES, LOADER_SOURCE, LOADER_VAR, isLoaderVar, loaderVarsIn, withoutLoaderVars, shScrubLines, psScrub };
+// The .NET profiler variables: with COR_ENABLE_PROFILING=1 (.NET Framework, which Windows PowerShell 5.1 runs on),
+// CORECLR_ENABLE_PROFILING=1 (.NET) or DOTNET_ENABLE_PROFILING=1 (the DOTNET_ prefix that .NET 11 makes the standard one, with
+// CORECLR_ kept for compatibility), the runtime loads the DLL that COR_PROFILER / CORECLR_PROFILER / DOTNET_PROFILER and the
+// *_PATH variables name (also the bitness and architecture forms _32, _64, _ARM32 and _ARM64)
+// into the program before its first line: for powershell.exe, before the first line of a Windows hook script, the Windows twin of
+// LD_PRELOAD. `zn audit` reports them (docs/threat-model.md, accepted limits).
+const WINDOWS_PROFILER_SWITCHES = ['COR_ENABLE_PROFILING', 'CORECLR_ENABLE_PROFILING', 'DOTNET_ENABLE_PROFILING'];
+const PROFILER_PATH_SUFFIXES = ['', '_32', '_64', '_ARM32', '_ARM64'];
+const WINDOWS_PROFILER_NAMES = [...WINDOWS_PROFILER_SWITCHES, 'COR_PROFILER', 'COR_PROFILER_PATH', 'COR_PROFILER_PATH_32', 'COR_PROFILER_PATH_64',
+  'CORECLR_PROFILER', 'DOTNET_PROFILER',
+  ...['CORECLR_PROFILER_PATH', 'DOTNET_PROFILER_PATH'].flatMap((p) => PROFILER_PATH_SUFFIXES.map((s) => p + s))];
+
+/**
+ * A PowerShell condition, true when a .NET profiler is on for this process (no cmdlet; names ignore case on Windows). The hooks run
+ * Windows PowerShell 5.1 (powershell.exe), which runs on .NET Framework: it reads COR_ENABLE_PROFILING, not the CORECLR_ form.
+ */
+function psProfilerOn() {
+  return "($env:COR_ENABLE_PROFILING -eq '1')";
+}
+
+/** Whether an environment variable turns on a .NET profiler (the runtime acts only on the value 1). Names ignore case, as on Windows. */
+function isProfilerOn(key, value) {
+  return WINDOWS_PROFILER_SWITCHES.includes(String(key).toUpperCase()) && String(value).trim() === '1';
+}
+
+module.exports = { WINDOWS_PROFILER_SWITCHES, WINDOWS_PROFILER_NAMES, isProfilerOn, psProfilerOn, isHookStopVar, hookStopAssignedIn, preloadAssignedIn, obscureLoaderKeyIn,preloadNamedIn, loaderNameMentionedIn, shellDotenvWrite, OPAQUE_WRITE, PRELOAD_WRITE_NAMES, SH_UNSET_NAMES, LOADER_LIBPATH, LOADER_PRELOAD, LOADER_PREFIXES, LOADER_NAMES, WINDOWS_NAMES, NODE_ENV_NAMES, WINDOWS_INERT_NAMES, LOADER_SOURCE, LOADER_VAR, isLoaderVar, loaderVarsIn, withoutLoaderVars, shScrubLines, psScrub, HOOK_PREFIXES, HOOK_NAMES, GIT_NAMES, isHookDropVar, SH_SHELL_GUARD, shHookUnsetLine };

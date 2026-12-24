@@ -44,7 +44,8 @@
  *       secrets_render_file when the output is not a new file inside the
  *       project: waits for the user to confirm it on the daemon's channel.
  *
- * Extras: status(), isUnlocked(), lock(), auditVerify(), createClient({home}), close().
+ * Extras: status(), isUnlocked(), lock(), auditVerify(), createClient({home}), close(),
+ * accountClient() (the account's own ~/.zn whatever ZN_HOME says; hooks, scrubber and broker use it).
  *
  * The connection authenticates both ways with the session key in
  * ~/.zn/run/session.key: the client checks the daemon's proof before it
@@ -54,7 +55,6 @@
 const fs = require('fs');
 const net = require('net');
 const path = require('path');
-const crypto = require('crypto');
 const store = require('./store');
 const exe = require('../exe');
 const { CODES, znError } = require('../errors');
@@ -66,7 +66,7 @@ const CONFIRM_TIMEOUT_MS = 150000;
 // zn team join asks two questions in a row (the organization lookup, then the join), each with
 // up to 120 s to answer, so the join waits longer than the other confirmed operations.
 const JOIN_CONFIRM_TIMEOUT_MS = 300000;
-const CONFIRMED_OPS = new Set(['recordApproval', 'updateSecretMeta', 'confirmFileWrite', 'confirmApproval', 'readBackup', 'teamJoin', 'teamLeave', 'confirmOrgOpening']); // teamLeave also asks the server (10 s at most)
+const CONFIRMED_OPS = new Set(['recordApproval', 'updateSecretMeta', 'confirmFileWrite', 'confirmApproval', 'readBackup', 'teamJoin', 'teamLeave', 'teamStatusReport', 'confirmOrgOpening']); // teamLeave also asks the server (10 s at most)
 // Network calls to the zn cloud (policy download and audit upload).
 const NETWORK_OPS = new Set(['teamSync']);
 const NETWORK_TIMEOUT_MS = 120000;
@@ -91,7 +91,7 @@ function endpoint(opts) {
   const p = store.paths(opts);
   const keyFile = path.join(p.runDir, 'session.key');
   if (process.platform === 'win32') {
-    const tag = crypto.createHash('sha256').update('zn-pipe\0' + p.home.toLowerCase()).digest('hex').slice(0, 24);
+    const tag = require('crypto').createHash('sha256').update('zn-pipe\0' + p.home.toLowerCase()).digest('hex').slice(0, 24);
     return { address: '\\\\.\\pipe\\zn-vault-' + tag, keyFile, unix: false };
   }
   const address = path.join(p.runDir, 'vault.sock');
@@ -106,12 +106,12 @@ function claimOf(c) {
 }
 
 function hmac(key, ...parts) {
-  return crypto.createHmac('sha256', key).update(parts.join('\0')).digest('hex');
+  return require('crypto').createHmac('sha256', key).update(parts.join('\0')).digest('hex');
 }
 
 function safeEqualHex(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length || !/^[0-9a-f]+$/.test(a)) return false;
-  return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+  return require('crypto').timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
 }
 
 /* Real path of the executable argv0 runs, on the given PATH; null if none.
@@ -185,7 +185,7 @@ class VaultClient {
       try { key = readSessionKey(ep.keyFile); } catch (err) { reject(err); return; }
       const socket = net.createConnection(ep.address);
       socket.setEncoding('utf8');
-      const state = { socket, pending: new Map(), nextId: 1, stage: 'hello', buf: '', clientNonce: crypto.randomBytes(16).toString('hex'), serverNonce: null };
+      const state = { socket, pending: new Map(), nextId: 1, stage: 'hello', buf: '', clientNonce: require('crypto').randomBytes(16).toString('hex'), serverNonce: null };
       this.connState = state;
       const fail = (err) => {
         for (const p of state.pending.values()) p.reject(err);
@@ -315,6 +315,7 @@ class VaultClient {
   confirmApproval(kind, project, summary) { return this.call('confirmApproval', [kind, project, summary]); }
   teamJoin(args) { return this.call('teamJoin', [args || {}]); }
   teamLeave() { return this.call('teamLeave', []); }
+  teamStatusReport(args) { return this.call('teamStatusReport', [args || {}]); }
   teamInfo() { return this.call('teamInfo', []); }
   teamHookInfo(args) { return this.call('teamHookInfo', args ? [args] : []); }
   teamChangeShown(to) { return this.call('teamChangeShown', [to]); }
@@ -330,6 +331,40 @@ class VaultClient {
   async isUnlocked() {
     try { await this.status(); return true; } catch (err) { return false; }
   }
+}
+
+/*
+ * The account's own zn folder: .zn in the home directory of the operating-system account (stats.userHome, from
+ * os.userInfo()), which HOME, USERPROFILE and ZN_HOME cannot move. os.homedir() only when the system reports no account
+ * home (some containers). The same folder lib/broker/approval-channel.js asks.
+ */
+function accountHome() {
+  const own = require('../stats').userHome();
+  return own || path.join(require('os').homedir(), '.zn');
+}
+
+let ignoredNoted = false;
+
+/*
+ * The client for the agent's side: hooks, the output scrubber, `zn run` and the MCP server. A project can set ZN_HOME
+ * (and HOME) for the agent, and the session key that authenticates the daemon is read from that same folder, so a
+ * daemon started in a folder the project names would pass the handshake. These callers always talk to the vault of
+ * the account's own ~/.zn. ZN_HOME still moves the vault for the commands the person runs in a terminal (zn unlock,
+ * zn secret ..., zn vault ...): those use createClient({}). When the folder the environment names is another one, one
+ * plain line says so on stderr, once per process; nothing is printed otherwise.
+ */
+function accountClient(opts = {}) {
+  const own = accountHome();
+  const named = store.paths({}).home;
+  if (path.resolve(named) !== path.resolve(own) && !ignoredNoted) {
+    ignoredNoted = true;
+    const err = opts.stderr || process.stderr;
+    try {
+      err.write('zn: agent hooks and the broker use the vault in ' + own + ', not the folder ZN_HOME or HOME names (' + named +
+        '). Unlock the vault there with `' + require('../zn-command').znCommand('unlock') + '` in a terminal without ZN_HOME.\n');
+    } catch (_) { /* stderr closed: the line is only a hint */ }
+  }
+  return new VaultClient({ home: own });
 }
 
 /* Default client: one shared connection per process, ZN_HOME read on first use. */
@@ -386,6 +421,9 @@ module.exports = {
   auditVerify: () => client().auditVerify(),
   close: () => { if (defaultClient) defaultClient.close(); defaultClient = null; },
   createClient: (opts) => new VaultClient(opts),
+  accountClient,
+  accountHome,
+  _resetIgnoredNote: () => { ignoredNoted = false; },
   resolveExecutable,
   VaultClient,
   endpoint,

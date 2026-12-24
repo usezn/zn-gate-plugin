@@ -75,9 +75,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const cfg = require('./config-file');
-const { askAsDeny, isPlainAsk } = require('./ask-deny');
+const { askAsDeny, isPlainAsk, askUserAlert, denyUserAlert } = require('./ask-deny');
 const { whichSync } = require('../broker/markers');
-const launcher = require('./launcher');
+const launcher = () => require('./launcher'); // only installing and removing hooks needs it
 
 const id = 'codex';
 // MCP calls are checked before they run: their arguments go through the same
@@ -205,7 +205,16 @@ function secretsServerCommand(env, cwd) {
 
 function normalize(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const name = raw.hook_event_name;
+  // An event with no readable name (the field is missing, null or renamed) is not ignored: a payload that carries a tool call is
+  // judged as the most protective kind, PreToolUse (PostToolUse when it has a result), and one that carries a prompt as a prompt.
+  // Otherwise a call would run unchecked on any install that does not name its hook (project installs, plugin hooks).
+  // An empty name is no name.
+  const named = typeof raw.hook_event_name === 'string' && raw.hook_event_name !== '';
+  const has = (k) => raw[k] !== undefined && raw[k] !== null;
+  const inferred = named ? undefined
+    : has('tool_name') || has('tool_input') ? (has('tool_response') ? 'PostToolUse' : 'PreToolUse')
+      : typeof raw.prompt === 'string' ? 'UserPromptSubmit' : undefined;
+  const name = named ? raw.hook_event_name : inferred;
   const event = name === 'PreToolUse' || name === 'PermissionRequest' ? 'pre_tool' : name === 'PostToolUse' ? 'post_tool' : name === 'UserPromptSubmit' ? 'user_prompt' : name === 'Stop' ? 'stop' : name === 'SessionStart' || name === 'SubagentStart' ? 'session_start' : null;
   // PermissionRequest is checked by the same policy as PreToolUse; respond() answers it with deny only.
   const base = { event, permissionRequest: name === 'PermissionRequest', cwd: raw.cwd || process.cwd(), sessionId: raw.session_id || null, raw };
@@ -223,22 +232,44 @@ function normalize(raw) {
     };
   }
   if (!event) return base;
-  const toolName = String(raw.tool_name || '');
+  // A falsy tool_name (undefined, null, '', 0, false, NaN) is '' and runner.js (unreadablePre) blocks the call, as it always did. A
+  // truthy name that is not a string (a number, array or object) is written out as text, so a call that carries a command text
+  // under such a name is still judged below.
+  const toolName = raw.tool_name ? String(raw.tool_name) : '';
   const mcp = /^mcp__(.+?)__(.+)$/.exec(toolName);
   const ti = raw.tool_input && typeof raw.tool_input === 'object' ? raw.tool_input : {};
-  // Unknown tools are treated like MCP output: their text is tokenized.
-  let tool = mcp ? 'mcp' : toolName === 'Bash' ? 'bash' : toolName === 'apply_patch' ? 'write' : 'mcp';
+  // An unknown tool without a string command stays on the MCP path. An unknown tool that carries a string command is judged as a
+  // shell command (shellLike below), and the files its other fields name keep their read and write checks (alsoPaths).
+  // A call that names a shell tool in any spelling (Bash, bash, shell), or any other tool that is not apply_patch and carries a
+  // command text, is judged as a shell command: a tool name zn does not know must never be the way past the command check.
+  const lower = toolName.toLowerCase();
+  // apply_patch in any letter case takes the write path: its text is a patch, read for the files it touches.
+  const isPatch = !mcp && lower === 'apply_patch';
+  const shellLike = !mcp && !isPatch && (lower === 'bash' || lower === 'shell' || typeof ti.command === 'string');
+  let tool = mcp ? 'mcp' : shellLike ? 'bash' : isPatch ? 'write' : 'mcp';
   const input = { command: typeof ti.command === 'string' ? ti.command : undefined, texts: [] };
   let evRaw = raw;
+  if (shellLike) {
+    // The files the other fields of a call on the shell path name keep their read and write checks (input.alsoPaths), for every
+    // spelling of the name: Bash, bash, shell and any other tool that carries a command, as in the Claude Code adapter. An address
+    // zn cannot read refuses the call. Before this change such a call (bash and shell in lower case, unknown names) took the MCP
+    // path, where decidePre in lib/hooks/runner.js reads no text of the other fields: it runs decideMcp only when input.args is set
+    // (the 'mcp' branch with input.args !== undefined) and tool_input is not read as args for a name that is not mcp__*__*, so the
+    // call fell through to decidePre's final allow. There was no text scan to keep; the file checks here are an addition.
+    const named = require('./copilot').pathsOf(ti, { loose: true });
+    if (named.bad) return { ...base, raw: evRaw, tool: 'write', toolName, mcp: null, input: { paths: named.paths, unparsed: true, texts: [] }, output: undefined };
+    input.alsoPaths = named.paths;
+  }
   if (mcp) {
     // For MCP, tool_input is the call's arguments; runner.js checks them.
     input.args = raw.tool_input === undefined || raw.tool_input === null ? {} : raw.tool_input;
     const command = mcp[1] === 'secrets' && OWN_SECRETS_TOOL.test(toolName) ? secretsServerCommand(process.env, base.cwd) : null;
     if (command) evRaw = { ...raw, command };
   }
-  if (toolName === 'apply_patch') {
+  if (isPatch) {
     // Every file the patch touches is checked by the policy; a patch whose
-    // file names cannot be read is refused rather than let through.
+    // file names cannot be read is refused rather than let through: input.unparsed (below) is true when no file name is
+    // found, and runner.js denies on it. The patch text is read as text, so input.command is cleared and never run as shell.
     const tooLong = String(ti.command || '').length > PATCH_SCAN_CAP;
     const scan = tooLong ? { files: [], suspicious: false } : patchScan(ti.command);
     const files = scan.files;
@@ -269,12 +300,20 @@ function respond(d) {
   if (ev.event === 'pre_tool') {
     const deny = (reason) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
     let out = null;
-    if (d.decision === 'deny') out = deny(d.message || 'Blocked by zn');
+    if (d.decision === 'deny') {
+      out = deny(d.message || 'Blocked by zn');
+      const alert = denyUserAlert(d);
+      if (alert) out.systemMessage = alert; // the person sees the alert; the model reads only the reason
+    }
     else if (d.updatedInput && d.kind === 'wrap' && typeof ev.input.command === 'string') {
       out = deny('zn: this command uses a stored secret. Run it through zn instead, exactly like this: zn run -- ' + ev.input.command +
         '  (zn puts the value only into that process, if the user allowed this command for the secret).');
     }
-    else if (isPlainAsk(d)) out = deny(askAsDeny('Codex CLI', d));
+    else if (isPlainAsk(d)) {
+      out = deny(askAsDeny('Codex CLI', d));
+      const alert = askUserAlert(d);
+      if (alert) out.systemMessage = alert; // the person sees the alert; the model reads only the policy line
+    }
     // Restoring detected tokens would need "allow" (skips the user's approval
     // policy) or "ask" (unsupported): stay silent. A question zn wanted to
     // ask is a deny, because Codex hooks cannot ask.
@@ -372,23 +411,24 @@ function handlerFor(opts = {}) {
   if (opts.command) return plain;
   // A project install runs `zn` from the PATH inside zn's start guard (launcher.projectShCommand): a missing zn or Node.js blocks.
   if ((opts.scope || 'user') === 'project') {
-    return (event) => ({ ...plain(), command: launcher.projectShCommand(id, event), commandWindows: launcher.windowsScriptCommand(launcher.projectWindowsScript(id, event), { cmd: true }) });
+    return (event) => ({ ...plain(), command: launcher().projectShCommand(id, event), commandWindows: launcher().windowsScriptCommand(launcher().projectWindowsScript(id, event), { cmd: true }) });
   }
   const platform = opts.platform || process.platform;
   const node = opts.nodePath || process.execPath;
   const runner = opts.runnerPath || cfg.runnerPath();
-  const file = platform === 'win32' ? null : launcher.writeLauncher(id, node, runner, { ...opts, deadlineS: launcher.launcherDeadlineS(HOOK_TIMEOUT_S), deadlineSoft: true });
+  const file = platform === 'win32' ? null : launcher().writeLauncher(id, node, runner, { ...opts, deadlineS: launcher().launcherDeadlineS(HOOK_TIMEOUT_S), deadlineSoft: true });
   return (event) => {
     const h = plain();
-    if (file) h.command = launcher.launcherCommand(file, event, platform);
-    const script = launcher.windowsScript(id, event, node, runner);
-    if (script) h.commandWindows = launcher.windowsScriptCommand(script);
+    if (file) h.command = launcher().launcherCommand(file, event, platform);
+    const script = launcher().windowsScript(id, event, node, runner);
+    if (script) h.commandWindows = launcher().windowsScriptCommand(script);
     return h;
   };
 }
 
 function install(opts = {}) {
   const file = hooksFile(opts);
+  cfg.assertProjectPath(file, opts, 'install', id);
   const data = cfg.readJson(file);
   const report = { settings: file, backup: cfg.backup(file), warnings: [] };
   data.hooks = cfg.hooksOf(data, file);
@@ -414,6 +454,7 @@ function install(opts = {}) {
 
 function uninstall(opts = {}) {
   const file = hooksFile(opts);
+  cfg.assertProjectPath(file, opts, 'uninstall', id);
   const report = { settings: file, backup: null, removed: 0, warnings: [] };
   if (!fs.existsSync(file)) return report;
   const data = cfg.readJson(file);
@@ -431,7 +472,7 @@ function uninstall(opts = {}) {
     // The launcher (see handlerFor) is shared by every config of this machine: one uninstall leaves it in place,
     // only the machine-wide uninstall (opts.removeLauncher) deletes it.
     if ((opts.scope || 'user') !== 'project' && opts.removeLauncher === true) {
-      try { fs.unlinkSync(launcher.launcherFile(id, opts)); } catch (_) { /* none */ }
+      try { fs.unlinkSync(launcher().launcherFile(id, opts)); } catch (_) { /* none */ }
     }
   }
   return report;

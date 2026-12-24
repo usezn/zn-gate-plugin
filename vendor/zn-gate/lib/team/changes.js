@@ -18,6 +18,7 @@
  */
 
 const fs = require('fs');
+const { readRegularText, writeFileAtomic } = require('../safe-write');
 const path = require('path');
 const { secretMatches, hostCovered } = require('./effective');
 
@@ -184,7 +185,7 @@ function noticePath(home) { return path.join(home, NOTICE_FILE); }
 
 function readNotice(home) {
   try {
-    const n = JSON.parse(fs.readFileSync(noticePath(home), 'utf8'));
+    const n = JSON.parse(readRegularText(noticePath(home)));
     return n && typeof n === 'object' && !Array.isArray(n) ? n : {};
   } catch (err) { return {}; }
 }
@@ -193,9 +194,7 @@ function writeNotice(home, n) {
   try {
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
     const file = noticePath(home);
-    const tmp = file + '.' + process.pid + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(n) + '\n', { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    writeFileAtomic(file, JSON.stringify(n) + '\n');
   } catch (err) { /* the notice is best effort */ }
 }
 

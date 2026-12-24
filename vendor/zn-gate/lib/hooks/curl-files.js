@@ -836,6 +836,22 @@ function curlFileOf(value, urlencode) {
   return v || null;
 }
 
+/* The files a curl form part reads through its ;headers=@file or ;headers=<file parameter (curl reads the part's extra
+   headers from that file and sends them), wherever the parameter stands in the part: after @file, <file, a plain value,
+   ;type= or ;filename=. A quoted file name is read up to its closing quote. curl matches the parameter name without regard
+   to case (HEADERS=, Headers=), and so does this. */
+function formHeaderFilesOf(text) {
+  const out = [];
+  const re = /;\s*headers=([@<])("([^"]*)"?|[^;]*)/gi;
+  let m;
+  while ((m = re.exec(String(text)))) {
+    let v = m[3] !== undefined ? m[3] : m[2];
+    v = v.replace(/(?:\\[nrt])+$/, '').replace(/["']+$/, '').trim();
+    if (v && v !== '-') out.push(v);
+  }
+  return out;
+}
+
 /* curl options whose value may be name@file (the file's content is sent). */
 const CURL_NAME_AT_FILE_OPTS = new Set(['--data-urlencode', '--url-query', '--variable']);
 
@@ -871,6 +887,7 @@ function atFilesOf(text) {
   if ((m = /^[@<](.+)$/.exec(word))) list(m[1]);
   else if ((m = /^[^=@<\s]*?(?::=@|=@|=<)(.+)$/.exec(word))) list(m[1]);
   else if ((m = /^[^=@]*@(.+)$/.exec(word))) push(m[1]);
+  for (const f of formHeaderFilesOf(word)) if (!out.includes(f)) out.push(f);
   return out;
 }
 
@@ -992,8 +1009,9 @@ function atFileWords(words, env = {}) {
     // The same for a file sent with @file (-d @f, -F name=@f, --data-urlencode name@f), apart or glued to its option.
     if (w.curl && !w.configText) {
       const atBuilt = (v, urlencode) => {
+        const built = (f) => /[$`]/.test(known(f).replace(/\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g, ''));
         const f = curlFileOf(v, urlencode);
-        return f !== null && /[$`]/.test(known(f).replace(/\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g, ''));
+        return (f !== null && built(f)) || formHeaderFilesOf(v).some(built);
       };
       let lm;
       if (w.curlAtValue && atBuilt(text, w.urlencode)) dynamicUpload = true;
@@ -1046,6 +1064,7 @@ function atFileWords(words, env = {}) {
     markCurlWords,
     atFileWords,
     curlFileOf,
+    formHeaderFilesOf,
     CURL_NAME_AT_FILE_OPTS,
     CURL_CONFIG_UNREADABLE_MESSAGE,
     CURL_CONFIG_EXPANSION_WRITE_MESSAGE,
