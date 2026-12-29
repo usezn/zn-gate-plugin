@@ -226,7 +226,7 @@ function normalize(raw) {
   const args = raw.args && typeof raw.args === 'object' ? raw.args : {};
   const root = raw.cwd || process.cwd();
   // A command or file tool that names its own working directory is checked from there.
-  const cwd = typeof args.workdir === 'string' && args.workdir ? path.resolve(root, args.workdir) : root;
+  const cwd = typeof args.workdir === 'string' && args.workdir ? require('../hooks/policy').inFolder(root, args.workdir) : root;
   const base = { cwd, sessionId: raw.sessionID || null, raw };
   if (raw.hook === 'chat.message') return { ...base, event: 'user_prompt', tool: null, input: { prompt: typeof raw.prompt === 'string' ? raw.prompt : '' } };
   const t = String(raw.tool || '');

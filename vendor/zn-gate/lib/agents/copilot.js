@@ -267,7 +267,8 @@ function taskCwd(c, workspace) {
   const home = process.env.HOME || os.homedir();
   const t = c.replace(/\$\{(workspaceFolder|userHome|env:HOME)\}/g, (m, k) => (k === 'workspaceFolder' ? workspace : home));
   if (t.includes('${')) return null;
-  return path.resolve(workspace, t);
+  const places = require('../hooks/policy').placesOf(t, workspace);
+  return places.length > 1 ? null : places[0]; // a ".." after a link: two folders, so it is refused as well
 }
 
 /** Whether a folder is the workspace or inside it, links followed. A task folder outside it is refused: its relative names cannot be judged. */
@@ -277,6 +278,8 @@ function insideFolder(dir, workspace) {
   const real = (p) => {
     let cur = path.resolve(p);
     const rest = [];
+    const far = require('../broker/files').leadsFar(cur); // on another computer: judged by its name
+    if (far !== null) return far;
     for (;;) {
       try { return path.join(fs.realpathSync(cur), ...rest); } catch (_) { /* go up */ }
       const up = path.dirname(cur);

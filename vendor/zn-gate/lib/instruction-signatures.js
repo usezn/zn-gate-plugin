@@ -297,7 +297,7 @@ function statusOf(file, settings, deps = {}) {
   if (!tool) return 'no_tool';
   let r;
   try {
-    r = require('child_process').spawnSync(tool, args, { timeout: timeoutFor(deps), windowsHide: true, stdio: ['ignore', 'ignore', 'ignore'], shell: false, env: cosignEnv(deps.projectDir), killSignal: 'SIGKILL' });
+    r = require('./programs').spawnSync(tool, args, { timeout: timeoutFor(deps), windowsHide: true, stdio: ['ignore', 'ignore', 'ignore'], shell: false, env: cosignEnv(deps.projectDir), killSignal: 'SIGKILL' });
   } catch (_) {
     return 'failed';
   }

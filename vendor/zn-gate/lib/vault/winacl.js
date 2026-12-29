@@ -49,7 +49,7 @@ let sidMemo = null; // the account SID, read once per process (real tools only)
 function lower(p) { return String(p).toLowerCase(); }
 
 function defaultRun(file, args, env) {
-  const r = require('child_process').spawnSync(file, args, {
+  const r = require('../programs').spawnSync(file, args, {
     encoding: 'utf8',
     windowsHide: true,
     timeout: TIMEOUT_MS,

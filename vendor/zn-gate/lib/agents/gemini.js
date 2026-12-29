@@ -139,7 +139,7 @@ function normalize(raw) {
   const toolName = typeof raw.tool_name === 'string' ? raw.tool_name : '';
   const args = isObj(raw.tool_input) ? raw.tool_input : {};
   const cwd = typeof args.dir_path === 'string' && args.dir_path && !/[\r\n]/.test(args.dir_path) && SHELL_TOOLS.has(toolName)
-    ? path.resolve(base.cwd, args.dir_path) : base.cwd;
+    ? require('../hooks/policy').inFolder(base.cwd, args.dir_path) : base.cwd;
   const ev = { ...base, cwd, event: 'pre_tool', toolName, rawArgs: args };
   const unreadable = (what) => ({ ...ev, tool: 'unreadable', input: { texts: [] }, unreadable: 'zn: could not read ' + what + ' of this call, so zn cannot check it.' });
 

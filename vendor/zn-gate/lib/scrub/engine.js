@@ -628,7 +628,8 @@ function isToken(s) {
 
 const { znCommand } = require('../zn-command');
 
-const LOCKED_WARNING = 'Your secret vault is locked, so the hidden secret values cannot be put back afterwards. ' +
+// Made when it is needed: naming the command looks for zn in every folder of the PATH, and every hook loads this file.
+const lockedWarning = () => 'Your secret vault is locked, so the hidden secret values cannot be put back afterwards. ' +
   'To keep them restorable next time, unlock it in your terminal with: ' + znCommand('unlock');
 
 function expectedToken(type) {
@@ -700,7 +701,7 @@ async function tokenizeWith(text, ctx, spansOfText) {
   const result = { text: out, replaced };
   if (locked) {
     result.locked = true;
-    result.warning = LOCKED_WARNING;
+    result.warning = lockedWarning();
   }
   return result;
 }
@@ -901,5 +902,5 @@ module.exports = {
   DESTINATIONS,
   POLICY,
   ACTIONS,
-  LOCKED_WARNING,
+  get LOCKED_WARNING() { return lockedWarning(); },
 };

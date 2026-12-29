@@ -1,7 +1,7 @@
 {
   "name": "zn-gate",
   "mcpName": "io.github.usezn/zn-gate",
-  "version": "1.19.0",
+  "version": "1.19.1",
   "description": "The local security layer for coding agents. zn-gate guards secrets, data and systems in Claude Code, Codex CLI, Cursor, OpenCode, Antigravity and ZCode desktop app, plus Gemini CLI and Copilot CLI (both experimental). No account, nothing sent by default.",
   "license": "MIT",
   "author": "usezn <admin@usezn.com>",

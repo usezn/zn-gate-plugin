@@ -22,7 +22,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { spawnSync } = require('child_process');
+const { spawnSync } = require('../programs');
 const { writeFileAtomic } = require('../broker/files');
 const { shQuote } = require('../shell-quote');
 

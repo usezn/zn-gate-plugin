@@ -1024,7 +1024,7 @@ const WIN_PRIVATE_SCRIPT = [
  * folder (so the user's own Documents folder is not searched) and `extra`; no profile. `io` is for tests: { spawnSync, powershell }.
  */
 function runWinPowerShell(script, extra, io = {}) {
-  const spawnSync = io.spawnSync || require('child_process').spawnSync;
+  const spawnSync = io.spawnSync || require('../programs').spawnSync;
   const ps = io.powershell !== undefined ? io.powershell : require('../exe').systemPowerShell();
   if (!ps) throw new Error('the system PowerShell was not found');
   const w = path.win32;

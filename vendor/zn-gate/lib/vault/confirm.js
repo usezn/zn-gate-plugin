@@ -218,9 +218,9 @@ function guiAvailable(opts = {}) {
 function guiChannel(opts = {}) {
   const env = opts.env || process.env;
   const timeoutMs = opts.timeoutMs || DEFAULT_TIMEOUT_MS;
-  // child_process is loaded here, not at the top: team/effective.js and others only need INVISIBLE from this file,
+  // programs.js is loaded here, not at the top: team/effective.js and others only need INVISIBLE from this file,
   // and loading it costs a few milliseconds in every hook process.
-  const spawnFn = opts.spawn || require('child_process').spawn;
+  const spawnFn = opts.spawn || require('../programs').spawn;
   let queue = Promise.resolve();
 
   function askOnce(req) {

@@ -14,13 +14,13 @@ const findReach = () => require('./find-reach'); // loaded only for a command th
 // In parentheses, so Node.js compiles it with the file and the compile cache keeps it.
 module.exports = (function policyCommands(deps) {
   const {
-    fs, os, path, exists, realOf, withLookups, outsideRel, loaderNameMentionedIn, shellDotenvWrite, OPAQUE_WRITE, znCommand, cliName, DIR_STACK_RE,
+    fs, os, path, exists, leadsFar, farPlace, realOf, withLookups, outsideRel, loaderNameMentionedIn, shellDotenvWrite, OPAQUE_WRITE, znCommand, cliName, DIR_STACK_RE,
     expandHome, slash, GNUPG_DIR_REASON, GPG_FOLDER_PROGRAMS, gpgReadOnlyCall, gpgSecretExportDenial, keyOf,
     expandEnv, contextOf, protectedElsewhere, credentialAfterCd, CD_READ_EXTRA, CD_NOT_READ, winSpelled, pathReadings,
-    bothReadings, UNRESOLVED_MESSAGE, resolvedOrDeny, physicalDotDot, classifyPath, expandBraces, braceShellWords, globRegExp,
+    bothReadings, UNRESOLVED_MESSAGE, resolvedOrDeny, joinTyped, linkedAfterCd, settingsLinksNamed, namesOnDisk, ruleNames, forCommand, placesOf, openedPlace, physicalDotDot, classifyPath, expandBraces, braceShellWords, globRegExp,
     classifyWordOnce, namesDotenv, readDenial, overBudget, keyFileDenial, credentialDenial, agentConfigDenial, unprovenEnvWriteDenial,
-    dotenvxGetDenial, dotenvShellWriteDenial, writtenByProgram, instructionWriteInWords, instructionWriteInPatch,
-    scanFirstCommand, REDIRECT_OP_WORD_RE, GLUED_END_RE, RW_END_RE, REDIRECT_FD_PREFIX_RE, gluedRedirect,
+    dotenvxGetDenial, dotenvShellWriteDenial, writtenByProgram, commandWordAt, instructionWriteInWords, instructionWriteInPatch,
+    scanFirstCommand, REDIRECT_OP_WORD_RE, redirectionsOf,
     dequoteFragment, SIMPLE_COMMANDS_MAX, commandName, READ_ONLY_CMDS, ENV_FILE_OPTION_PROGRAMS, DOTENV_RUNNERS,
     DOTENV_DEFAULT_FILE, DOTENV_CASCADE, cascadeFilesIn, DOTENVX_NO_LOAD_SUBS, DOTENVX_KEYS_SUBS, DOTENV_KEYS_FILE,
     DOTENVX_KNOWN_SUBS, DOTENV_VALUE_OPTIONS, PACKAGE_RUNNERS, PACKAGE_RUNNER_PAIRS, PACKAGE_RUNNER_PAIR_HEADS,
@@ -42,30 +42,41 @@ function ofEnvOrGit(words, own = false) {
   return words.map((x) => {
     if (x.seq !== seq) { seq = x.seq; next = xargs = inside = false; }
     const text = String(x.text);
-    const isIt = /^(?:env|git)$/i.test(text.split('/').pop());
+    const name = text.slice(text.lastIndexOf('/') + 1);
+    const isIt = /^(?:env|git)$/i.test(name);
     if ((next || xargs) && isIt) inside = !own;
     else if (/^\\?;$/.test(text)) inside = false;
     next = /^-(?:exec|ok)(?:dir)?$/.test(text);
-    if (/^xargs$/i.test(text.split('/').pop())) xargs = true;
+    if (/^xargs$/i.test(name)) xargs = true;
     return inside || /^(?:env|git)$/i.test(bareHead(x.head));
   });
 }
 
+const CHDIR_OPTION_RE = /^(?:-C|--chdir(?:=.*)?)$/;
 /* The words of the command that stand after a cd (or pushd, popd, env -C, git -C), as seq + text keys. */
 function wordsAfterCd(readings) {
   const keys = new Set();
   for (const words of readings) {
     let seen = false;
-    const elsewhere = ofEnvOrGit(words);
+    const elsewhere = words.some((x) => CHDIR_OPTION_RE.test(String(x.text))) ? ofEnvOrGit(words) : [];
     for (let k = 0; k < words.length; k++) {
       const x = words[k];
-      if (seen && typeof x.text === 'string') keys.add(x.seq + ':' + x.text);
+      if ((seen || x.afterCd) && typeof x.text === 'string') keys.add(x.seq + ':' + x.text);
       const word = String(x.text).replace(/^[({]+/, '').toLowerCase();
       if (CD_CMDS.has(word) || word === 'popd' || word === 'pop-location') seen = true;
-      else if (elsewhere[k] && /^(?:-C|--chdir(?:=.*)?)$/.test(String(x.text))) seen = true;
+      else if (elsewhere[k] && CHDIR_OPTION_RE.test(String(x.text))) seen = true;
     }
   }
   return keys;
+}
+/* The folder that each cd of one reading names, as seq + text keys: its first word that is not an option. */
+function cdTargets(words) {
+  const out = new Map();
+  for (const w of words) {
+    if (w.redirectTarget || w.input || out.has(w.seq) || !CD_CMDS.has(bareHead(w.head).toLowerCase()) || /^(?:-.+|\/d|)$/i.test(w.text) || CD_CMDS.has(bareHead(w.text).toLowerCase())) continue;
+    out.set(w.seq, w.seq + ':' + w.text);
+  }
+  return [...out.values()];
 }
 let cdReadCmds = null;
 /* Whether a word is a file operand of a command that reads it, and stands after a cd: only those are the file of the folder the cd
@@ -78,6 +89,198 @@ function cdCredentialOperand(w, text, afterCdKeys) {
   if (!cdReadCmds) cdReadCmds = new Set([...READ_ONLY_CMDS].filter((c) => !CD_NOT_READ.includes(c)).concat(CD_READ_EXTRA));
   return cdReadCmds.has(head) || (w.git && /^(?:show|cat-file|diff|log|grep|blame|apply|archive)$/.test(String(w.sub || '')));
 }
+/* sort -oFILE, sort -uoFILE, gcc -Wl,-Map,FILE,-x: what can be a file name joined to an option of a program that can write, as words of their own:
+   the text after each of the first eight letters, and from every place where the path of a settings file can begin, to the end of the word and to the
+   next comma, and never past a space (a commit message in -m"..." is no path). They are judged only as the settings of zn or of an agent: most of
+   them are no file at all. Not seen: a link to those settings with a name of its own, after a comma or after more than eight letters, and a
+   path with a space after more than eight letters. */
+const GLUED_START_RE = /[/\\~${]|\.(?=[^0-9])|settings|hooks|config|mcp_config|opencode|gemini-cli|github-copilot|copilot|antigravity|policy\.d|plugins?/gi;
+// A piece without any of these cannot name those files: no name of theirs, and nothing that the shell turns into one.
+const GLUED_NAME_RE = /[\\~${}*?[]|\.[^0-9./]|settings|hooks|config|opencode|gemini-cli|copilot|antigravity|policy\.d|plugin/i;
+const GIT_MESSAGE_SUBS = new Set(['commit', 'tag', 'merge', 'stash', 'notes']);
+const PATH_LONGEST = 4096; // no system opens a longer path, so the time does not grow with the square of the word
+function gluedValues(words) {
+  const out = [];
+  for (const w of words) {
+    if (!w.head || w.redirectTarget || w.input || READ_ONLY_CMDS.has(w.head) || !/^--?[A-Za-z0-9]/.test(w.text)) continue;
+    if (w.git && GIT_MESSAGE_SUBS.has(w.sub) && /^-[A-Za-z]*m/.test(w.text)) continue; // git commit -m"..."
+    const text = w.text;
+    const values = new Set();
+    // The commas outside braces, and the end of what can be a path.
+    const cuts = [];
+    const space = text.search(/\s/);
+    const end = space < 0 ? text.length : space;
+    for (let i = 0, depth = 0; i < end; i++) {
+      if (text[i] === '{') depth++; else if (text[i] === '}' && depth) depth--; else if (text[i] === ',' && !depth) cuts.push(i);
+    }
+    const letters = text[1] === '-' || text.includes('=') ? 0 : /^-([A-Za-z0-9]{1,8})/.exec(text)[1].length;
+    for (let i = 2; i <= letters + 1; i++) { values.add(text.slice(i)); if (cuts.length && cuts[0] > i) values.add(text.slice(i, cuts[0])); }
+    const starts = (from, to, last) => {
+      const part = text.slice(from, to);
+      if (GLUED_NAME_RE.test(part)) for (const m of part.matchAll(GLUED_START_RE)) if (from + m.index > 1) values.add(text.slice(from + m.index, last || from + m.index + PATH_LONGEST));
+    };
+    let from = 0;
+    for (const cut of cuts) { starts(Math.max(from, cut - PATH_LONGEST), cut, cut); from = cut + 1; }
+    starts(Math.max(0, end - PATH_LONGEST), end);
+    // A brace list can be longer than the path it stands for.
+    const brace = end > PATH_LONGEST ? text.indexOf('{') : -1;
+    if (brace > 1) for (const k of [brace, Math.max(2, text.slice(0, brace).search(/[^\s,=]*$/))]) values.add(text.slice(k));
+    for (const v of values) if (v) out.push({ ...w, text: v, typed: text });
+  }
+  return out;
+}
+/* cp settings.json .gemini/, install, rsync, Copy-Item -Destination: the files that a copy, a move or a link leaves in its destination folder under the
+   name they have, as words of their own (.gemini/settings.json). They are judged only as the settings of an agent, so only the names that such a
+   file can have are kept, with the first .json name for the folders where every one counts. The names of a pattern, and those in a folder copied by
+   its contents (x/.) or as the inner part of a settings folder (copilot into .github), are read from the disk. Not seen: names that come from
+   another program (xargs, find -exec) or that are not on the disk yet, and a folder copied whole that has such settings inside it. */
+const COPY_CMDS = new Set(['cp', 'gcp', 'mv', 'gmv', 'install', 'ginstall', 'rsync', 'ln', 'gln', 'copy', 'xcopy', 'robocopy', 'copy-item', 'cpi', 'move', 'move-item', 'mi']);
+const COPY_PS = new Set(['copy', 'copy-item', 'cpi', 'cp', 'move', 'move-item', 'mi', 'mv']);
+const LANDED_NAME_RE = /^(?:settings[^/]*|hooks|mcp_config|config)\.json$/i;
+const LANDED_NAMES = ['settings.json', 'settings.local.json', 'hooks.json', 'mcp_config.json', 'config.json'];
+// PowerShell and cmd.exe end the name of a folder with a backslash (copy a .gemini\ -Force), which a POSIX shell joins to what follows. In double
+// quotes (".gemini\") only for a word that begins with the quote, so the \" inside a message stays as it is.
+const ENDS_IN_BACKSLASH_RE = /\\(?=[\s;&|)}<>])/g;
+const QUOTED_BACKSLASH_RE = /(?<![^\s=:,(])("[^"\n]*)\\"(?=[\s;&|)}<>]|$)/g;
+// A } that is not quoted at the end of a word: the end of a PowerShell block ({ Copy-Item a .gemini }), or a letter of a name.
+const ENDS_IN_BRACE_RE = /^[^{}'"]*\}+$/;
+const CMD_COPY_RE = /^(?:.*[\\/])?(?:copy|xcopy|robocopy|move)(?:\.exe)?$/i;
+const LANDED_INNER_RE = /^(?:copilot|hooks|antigravity|antigravity-cli|config|cli|policy\.d)$/i;
+/* The folder in -tDIR, -vtDIR, --target-directory=DIR or a shorter spelling of it: ['', DIR], with '' for DIR when it is the next word. The letters
+   that take a value (install -oroot) end the search. */
+function targetOption(t) {
+  const long = /^(--t[a-z-]*)(?:=(.*))?$/.exec(t);
+  if (long) return '--target-directory'.startsWith(long[1]) ? [t, long[2] || ''] : null;
+  return /^-[A-RT-Za-fh-lnp-su-z]*t(.*)$/.exec(t);
+}
+// The letters of each program that take no value and do not change what its operands are.
+const PLAIN_LETTERS = { cp: 'abdfilLnPpRrsTuvx', mv: 'bfinTuv', install: 'bcCpsvT', ln: 'bdFfiLnPrsTv' };
+/* cp settings.json backup/ -S .gemini: whether the last word can only be the suffix of a backup. It holds for a command that is nothing but one of
+   these programs, letters of its list, plain names and one -S or --suffix with its value at the end, in the GNU programs, which read an option after
+   the operands (not with POSIXLY_CORRECT). The value must not be a folder that is there, nor a link: a copy of several names needs one. */
+function endsInSuffix(cmd, opts) {
+  if (process.platform !== 'linux' && process.platform !== 'win32') return false;
+  if (typeof cmd !== 'string' || cmd.length > 4096 || !/^[A-Za-z0-9_./ \t-]+$/.test(cmd)) return false;
+  const cwd = opts.cwd;
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || process.env.POSIXLY_CORRECT !== undefined || (opts.env && opts.env.POSIXLY_CORRECT !== undefined)) return false;
+  const words = cmd.split(/[ \t]+/).filter(Boolean);
+  const isSuffix = (w) => w === '-S' || w === '--suffix';
+  const value = words[words.length - 1];
+  if (words.length < 5 || !Object.hasOwn(PLAIN_LETTERS, words[0]) || !isSuffix(words[words.length - 2]) || !/^\.?[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(value)) return false;
+  let names = 0;
+  for (const w of words.slice(1, -2)) {
+    if (w[0] !== '-') names++;
+    else if (w.length < 2 || [...w.slice(1)].some((c) => !PLAIN_LETTERS[words[0]].includes(c))) return false;
+  }
+  if (names < 2 || leadsFar(cwd) !== null) return false;
+  try { const st = fs.lstatSync(cwd + path.sep + value); return !st.isDirectory() && !st.isSymbolicLink(); } catch (e) { return e.code === 'ENOENT'; }
+}
+function landedValues(readings, opts, cmd) {
+  const out = [];
+  const seen = new Set();
+  const ctx = contextOf(opts);
+  const bases = [...new Set([path.resolve(ctx.cwd), ...((opts.cdBases && opts.cdBases.dirs) || [])])];
+  const onDisk = new Map();
+  const namesIn = (pattern) => {
+    if (!onDisk.has(pattern)) onDisk.set(pattern, bases.flatMap((b) => namesOnDisk(pattern, b, opts.budget)).map((n) => path.basename(n.path)));
+    return onDisk.get(pattern);
+  };
+  const copy = (seg) => {
+    const progs = seg.map((x) => x.text.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, ''));
+    const at = commandWordAt(seg, progs);
+    if (at < 0 || !COPY_CMDS.has(progs[at])) return;
+    const name = progs[at];
+    const windows = /^(?:copy|xcopy|robocopy|move)$/.test(name);
+    let dest = null; // { w, text }: the word that names the destination folder, and the folder
+    let option = false; // the word before this one is an option, so this one can be its value
+    const operands = [];
+    for (let i = at + 1; i < seg.length; i++) {
+      const w = seg[i];
+      const t = w.text;
+      if (!t || w.redirectTarget || w.input) continue;
+      if (windows && /^\/[A-Za-z-]+(?::.*)?$/.test(t)) continue; // copy /y
+      if (t[0] !== '-' || t === '-') { operands.push({ w, text: t, option }); option = false; continue; }
+      option = true;
+      const ps = COPY_PS.has(name) ? /^-des[a-z]*(?::(.*))?$/i.exec(t) : null;
+      const psPath = COPY_PS.has(name) ? /^-(?:path|literalpath|lp):(.+)$/i.exec(t) : null;
+      const dir = windows || name === 'rsync' || /-item$|^(?:cpi|mi)$/.test(name) ? null : targetOption(t);
+      const value = ps ? ps[1] || '' : dir ? dir[1] : null;
+      if (psPath) operands.push({ w, text: psPath[1] });
+      else if (value) dest = { w, text: value };
+      else if (value === '' && i + 1 < seg.length) { i++; dest = { w: seg[i], text: seg[i].text }; }
+    }
+    const named = operands.flatMap((o) => (expandBraces(o.text) || [o.text]).map((text) => ({ ...o, text })));
+    let sources = named;
+    if (name === 'robocopy') {
+      // robocopy FROM TO [names]
+      if (named.length < 2) return;
+      dest = named[1];
+      sources = named.length > 2 ? named.slice(2) : [{ w: named[0].w, text: named[0].text + '/*' }];
+    } else if (!dest) {
+      if (name === 'ln' && named.length === 1) dest = { w: named[0].w, text: '.' };
+      else if (named.length < 2) return;
+      else { dest = named[named.length - 1]; sources = named.slice(0, -1); }
+      // cp a .gemini/ -S .bak: the last word can be the value of an option, and then the folder is the one before it.
+      for (let k = named.length - 1, left = 64; k > 1 && named[k].option && left--; k--) into(name, named[k - 1], named.slice(0, k - 1));
+    }
+    into(name, dest, sources);
+  };
+  const into = (name, dest, sources) => {
+    if (name === 'rsync' && /^[^\\/]{2,}:/.test(dest.text)) return; // to another computer
+    const folder = dest.text.replace(/[\\/]+$/, '') || '/';
+    const land = (n) => {
+      const text = folder === '/' ? '/' + n : folder + '/' + n;
+      const key = dest.w.seq + '\0' + text;
+      if (!seen.has(key)) { seen.add(key); out.push({ ...dest.w, text, typed: dest.w.text }); }
+    };
+    let anyJson = false;
+    const keep = (n, inner = '') => {
+      if (LANDED_NAME_RE.test(n)) land(inner + n);
+      else if (!anyJson && /\.json$/i.test(n) && !/^opencode\.json$/i.test(n)) { anyJson = true; land(inner + n); }
+    };
+    const done = new Set();
+    for (const s of sources) {
+      for (const one of COPY_PS.has(name) && s.text.includes(',') ? s.text.split(',') : [s.text]) {
+        if (!one || done.has(one)) continue;
+        done.add(one);
+        const src = slash(expandEnv(expandHome(one, ctx.home), ctx.env).text);
+        const contents = /(?:^|\/)\.{1,2}\/*$/.test(src) || (name === 'rsync' && src.endsWith('/'));
+        const bare = src.replace(/\/+$/, '');
+        const last = bare.slice(bare.lastIndexOf('/') + 1);
+        if (contents) { for (const n of namesIn((bare || '/') + '/*')) keep(n); continue; }
+        if (/[*?[]/.test(last)) {
+          const re = globRegExp(keyOf(last));
+          if (!anyJson || LANDED_NAMES.some((n) => re.test(n))) for (const n of namesIn(bare)) keep(n);
+          continue;
+        }
+        keep(last);
+        if (LANDED_INNER_RE.test(last)) for (const n of namesIn(bare + '/*')) keep(n, last + '/');
+        if (name === 'xcopy') for (const n of namesIn(bare + '/*')) keep(n);
+      }
+    }
+  };
+  const spelled = cmd.replace(QUOTED_BACKSLASH_RE, '$1/"').replace(ENDS_IN_BACKSLASH_RE, '/');
+  for (const reading of spelled === cmd ? readings : readings.concat([allWords(spelled, false), allWords(spelled, WIN_SEPARATOR_READING)])) {
+    let i = 0;
+    while (i < reading.length) {
+      let j = i;
+      while (j < reading.length && reading[j].seq === reading[i].seq) j++;
+      const seg = reading.slice(i, j);
+      // A word that begins with # is a comment, and the operands end there. In cmd.exe it is a name, so there both readings are
+      // judged, and also where the words come from inside quotes and it is not known how they were typed.
+      const typed = (x) => (x.raw === undefined ? x.text : x.raw);
+      const note = seg.findIndex((x) => typed(x)[0] === '#');
+      const cut = note < 0 ? seg : seg.slice(0, note);
+      for (const words of note >= 0 && (process.platform === 'win32' || seg[note].raw === undefined || seg.some((x) => CMD_COPY_RE.test(x.text))) ? [cut, seg] : [cut]) {
+        copy(opts.endsInSuffix ? words.slice(0, -2) : words);
+        const end = words.findIndex((x) => ENDS_IN_BRACE_RE.test(typed(x)));
+        if (end > 0) copy(words.slice(0, end).concat({ ...words[end], text: words[end].text.replace(/\}+$/, '') }).filter((x) => x.text));
+      }
+      i = j;
+    }
+  }
+  return out;
+}
 function allWords(cmd, posix = false) {
   const out = [];
   let rest = String(cmd);
@@ -89,44 +292,43 @@ function allWords(cmd, posix = false) {
     const gi = gitStart(scan.words);
     const sub = gi >= 0 ? gitSubcommand(scan.words.slice(gi)) : '';
     const gitArgs = sub ? scan.words.map((x) => x.text) : null;
+    // What the last operator of the word before left open: its file is this word.
+    let open = null;
     for (let k = 0; k < scan.words.length; k++) {
       const w = scan.words[k];
-      const prev = k > 0 ? scan.words[k - 1].text : '';
-      const prevRaw = k > 0 ? rest.slice(scan.words[k - 1].start, scan.words[k - 1].end) : '';
       const raw = rest.slice(w.start, w.end);
-      // The operator can sit at the end of the word before (`echo x> file`, `echo x>> file`) or inside the word
-      // (`echo x>file`): a redirect whatever the program, bash, cmd.exe or PowerShell.
-      const glued = gluedRedirect(raw);
-      const prefixRaw = glued ? raw.slice(0, glued.at) : '';
-      // A descriptor in front (`2>x`, `{fd}>x`) belongs to the operator; any other prefix is an argument of its own.
-      const gluedOp = glued !== null && !REDIRECT_FD_PREFIX_RE.test(prefixRaw);
-      // `<>` opens a file for reading AND writing (`1<> .env`, `{fd}<>.env`, `x<>.env`): it is a write redirection.
-      const rwAt = glued === null ? raw.indexOf('<>') : -1;
-      const afterOp = REDIRECT_OP_WORD_RE.test(prev) || GLUED_END_RE.test(prevRaw) || RW_END_RE.test(prevRaw);
-      const isRedirTarget = afterOp || /^(?:[0-9]*|\*)(?:>\||>>?)./.test(w.text) || glued !== null || rwAt >= 0;
-      let t = w.text;
-      let targetRaw = raw;
-      if (rwAt >= 0) {
-        const before = raw.slice(0, rwAt);
-        if (before && !REDIRECT_FD_PREFIX_RE.test(before)) out.push({ text: dequoteFragment(before, posix), redirectTarget: afterOp, head, seq: guard, sub, gitArgs, git: gi >= 0 });
-        targetRaw = raw.slice(rwAt + 2);
-        t = dequoteFragment(targetRaw, posix);
+      const found = redirectionsOf(raw, posix === WIN_SEPARATOR_READING);
+      // Written out, so that every word has the same shape: a copy by spread made each later look at a word slower on Node.js 18 and 20.
+      const word = (text, redirectTarget, input, by = head) => ({ text, redirectTarget, head: by, seq: guard, sub, gitArgs, git: gi >= 0, opAfter: scan.operator, raw, input });
+      // The file of a redirection. On Windows a drive path after `>` is taken as typed: its backslashes are separators, not escapes.
+      const file = (piece, op) => {
+        const typed = op.out && /^[A-Za-z]:\\/.test(piece) && !/['"]/.test(piece);
+        out.push(word(typed ? piece : dequoteFragment(piece, posix), op.out, !op.out));
+      };
+      if (!found) {
+        // A quoted operator (">x", or ">" before a word) counts as one too.
+        const quoted = /^(?:[0-9]*|\*)(?:>\||>>?)./.test(w.text) || (k > 0 && REDIRECT_OP_WORD_RE.test(scan.words[k - 1].text));
+        if (open && !quoted) file(raw, open);
+        else out.push(word(/[<>]/.test(w.text) ? w.text.replace(/^(?:[0-9]*|\*)(?:>\||>>?)/, '').replace(/^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?<>?/, '') : w.text, quoted));
+        open = null;
+        continue;
       }
-      if (glued) {
-        targetRaw = raw.slice(glued.at + glued.len);
-        t = dequoteFragment(targetRaw, posix);
-        // `cat ~/.ssh/id_rsa>x` reads the file before it writes x: the part before the operator is checked as a word.
-        if (gluedOp) out.push({ text: dequoteFragment(prefixRaw, posix), redirectTarget: afterOp, head, seq: guard, sub, gitArgs, git: gi >= 0 });
+      // cat<file, tee x<file, cat x>&1, <in>out: the word before the first operator and every file are words of their own.
+      if (found.before) {
+        if (open) file(found.before, open);
+        else out.push(word(dequoteFragment(found.before, posix), false, undefined, k === 0 ? commandName([{ text: dequoteFragment(found.before, posix) }]) : head));
       }
-      // Input redirections: <file, 0<file, <>file (read and write), {fd}<file.
-      t = t.replace(/^(?:[0-9]*|\*)(?:>\||>>?)/, '').replace(/^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?<>?/, '');
-      // A drive path after a redirect (cmd.exe and PowerShell write them with "\"): the backslashes are separators,
-      // not shell escapes, so the target is read as typed (C:\Users\me\.claude\*.json keeps its "\*").
-      if (isRedirTarget) {
-        const typed = targetRaw.replace(/^(?:[0-9]*|\*)(?:>\||>>?)/, '');
-        if (/^[A-Za-z]:\\/.test(typed) && !/['"]/.test(typed)) t = typed;
-      }
-      out.push({ text: t, redirectTarget: isRedirTarget, head, seq: guard, sub, gitArgs, git: gi >= 0, opAfter: scan.operator });
+      for (const op of found.ops) if (op.target) file(op.target, op);
+      const last = found.ops[found.ops.length - 1];
+      open = last.target ? null : last;
+    }
+    // x>&file: the scanner stops at the &, and the file is the word after it. A number or - is a descriptor (2>&1).
+    if (open && scan.operator === '&' && scan.words[scan.words.length - 1].end === scan.end && open.op === '>') {
+      const next = scanFirstCommand(rest.slice(scan.end + 1), posix).words[0];
+      const raw = next ? rest.slice(scan.end + 1 + next.start, scan.end + 1 + next.end) : '';
+      const found = redirectionsOf(raw, posix === WIN_SEPARATOR_READING);
+      const name = found ? found.before : raw;
+      if (name && !/^[0-9]*-?$/.test(name)) out.push({ text: dequoteFragment(name, posix), redirectTarget: true, head, seq: guard, sub, gitArgs, git: gi >= 0, opAfter: undefined, raw: undefined, input: undefined });
     }
     rest = rest.slice(scan.end + 1);
   }
@@ -303,6 +505,63 @@ function agentsDirRisky(t, w) {
  * a link that already exists is followed instead (physicalDotDot, cdBasesOf).
  */
 
+const GOES_TO_RE = /(?:\b(?:cd|chdir|sl|pushd|set-location|push-location)\s+(?:\/d\s+)?(?:-\w+[\s:]+)?["']?|(?:^|[;&|\n("'])\s*)([a-z]:|[\\/]{2}[^\\/\s"']+[\\/][^\\/\s"';&|]+)/gi;
+
+/**
+ * The refusal for a command that puts a link where zn does not look (linkPlaces): a later call would read through it under a harmless name.
+ * mv and cp put one there only when another of their operands is a link now.
+ */
+function farLinkDenial(words, opts, text) {
+  const wanted = words.filter((x) => x.linkPlaces && x.linkPlaces.length);
+  if (!wanted.length) return null;
+  const from = new Set([opts.cwd || process.cwd(), ...((opts.cdBases && opts.cdBases.dirs) || [])]);
+  // Also the drives and shares the text goes to in a way the readings lose: Z: alone, or cd Z:\; where the shell reading joins \ and ;
+  for (const m of text.matchAll(GOES_TO_RE)) from.add(m[1] + '\\');
+  const seen = new Set();
+  for (const { linkPlaces: places } of wanted) {
+    let link = places.moved ? null : true;
+    for (const place of places) {
+      if (seen.has(place) && !places.moved) continue;
+      seen.add(place);
+      if (overBudget(opts.budget, 0)) return TOO_SLOW_MESSAGE;
+      // An unquoted \\host\share is read with one backslash at the front: the command says which one it was.
+      const host = /^\\[^\\/]+/.exec(place);
+      const deny = farPlaceDenial(host && text.includes('\\' + host[0]) ? '\\' + place : place, from, opts);
+      if (!deny) continue;
+      if (link === null) link = places.some((p) => isLink(p, from, opts));
+      if (link) return deny;
+    }
+  }
+  return null;
+}
+
+function farPlaceDenial(place, from, opts) {
+  for (const cwd of from) {
+    const deny = bothReadings(place, { ...opts, cwd }, (view) => {
+      const r = resolvedOrDeny(place, view);
+      const far = r.deny ? null : r.places.map(leadsFar).find((f) => f !== null) || null;
+      if (far === null) return r.deny;
+      return 'zn: this command puts a link on ' + farPlace(far) + '. zn does not look there before a call is approved, so it could not tell where the link leads when it is used.' +
+        ' Make the link inside the project, or ask the user to run the command in their own terminal.';
+    });
+    if (deny) return deny;
+  }
+  return null;
+}
+
+/** Whether a word of the command names a link that is on the disk now, from any folder the command can be in. */
+function isLink(word, from, opts) {
+  for (const cwd of from) {
+    const r = resolvedOrDeny(word, { ...opts, cwd });
+    if (r.deny) continue;
+    for (const abs of r.places) {
+      if (leadsFar(path.dirname(abs)) !== null) continue;
+      try { if (fs.lstatSync(abs).isSymbolicLink()) return true; } catch (_) { /* no such name there */ }
+    }
+  }
+  return false;
+}
+
 /*
  * The curl and @file checks live in curl-files.js, loaded on the first command that can need them. They only act on a word
  * that names curl (programName lower-cases it, so a case-insensitive match is a superset), on a command with so many words
@@ -312,7 +571,7 @@ function agentsDirRisky(t, w) {
 let curlFilesApi = null;
 function curlFilesOf() {
   if (!curlFilesApi) {
-    curlFilesApi = require('./curl-files')({ ASSIGNMENT_RE, CD_CMDS, DIR_STACK_RE, GIT_WRAPPERS, REDIRECT_OP_WORD_RE, bareHead, expandHome, programName, skipWrapper, slash });
+    curlFilesApi = require('./curl-files')({ ASSIGNMENT_RE, CD_CMDS, DIR_STACK_RE, GIT_WRAPPERS, REDIRECT_OP_WORD_RE, bareHead, expandHome, placesOf, openedPlace, programName, skipWrapper, slash });
   }
   return curlFilesApi;
 }
@@ -974,10 +1233,11 @@ function keychainQuery(cmd, env) {
  * an agent memory or instruction file leaves the notice from instructionWriteNotice in `opts.instructionNotice.hit`.
  */
 function bashDenial(cmd, opts = {}) {
-  return withLookups(() => bashDenialNow(cmd, opts));
+  return withLookups(() => forCommand(() => bashDenialNow(cmd, opts)));
 }
 
-function bashDenialNow(cmd, opts) {
+function bashDenialNow(cmd, given) {
+  const opts = { ...given, endsInSuffix: endsInSuffix(cmd, given) };
   let found = bashDenialOf(cmd, opts) || levelDenial(cmd, opts);
   // A substitution zn cannot work out is judged last, so a command that is refused for another reason keeps that message.
   if (!found && /\$\(|`/.test(String(cmd || ''))) {
@@ -1057,9 +1317,8 @@ function findDeleteDenial(words, opts) {
     if (!named) continue;
     for (const r of rest) {
       if (r.startsWith('-') || r === '(' || r === '!') break;
-      const root = keyOf(slash(path.resolve(cwd, expandEnv(expandHome(r, home), env).text)));
-      const rootPrefix = root.endsWith('/') ? root : root + '/';
-      if (/[$`]/.test(r) || homes.some((h) => h === root || h.startsWith(rootPrefix))) {
+      const roots = placesOf(expandEnv(expandHome(r, home), env).text, cwd).map((p) => keyOf(slash(p)));
+      if (/[$`]/.test(r) || roots.some((root) => homes.some((h) => h === root || h.startsWith(root.endsWith('/') ? root : root + '/')))) {
         return 'zn: this find deletes files under ' + r + ', which holds zn\'s vault (~/.zn) or an agent\'s plugins, and the ' +
           'names it matches include them, so it was blocked: an agent may not change how zn and its hooks run. Ask the user to make this change.';
       }
@@ -1221,7 +1480,7 @@ function findInZnFolders(words, text, spelled, opts) {
   const linksIn = (dir) => {
     if (!linkLists.has(dir)) {
       let names = [];
-      try { names = fs.readdirSync(rooted(dir), { withFileTypes: true }).slice(0, 5000).filter((e) => e.isSymbolicLink()).map((e) => e.name); } catch (_) { /* not there */ }
+      if (require('../broker/files').leadsFar(rooted(dir)) === null) try { names = fs.readdirSync(rooted(dir), { withFileTypes: true }).slice(0, 5000).filter((e) => e.isSymbolicLink()).map((e) => e.name); } catch (_) { /* not there */ }
       linkLists.set(dir, names);
     }
     return linkLists.get(dir);
@@ -1543,6 +1802,9 @@ function foldedSpaces(cmd) {
 function bashDenialSpaces(cmd, opts = {}) {
   const deny = bashDenialText(cmd, opts);
   if (deny) return deny;
+  // $(pwd)/name is read as $PWD/name too.
+  const here = String(cmd).replace(/(?:\$\(pwd\)|`pwd`)(?=[\\/])/g, () => '$PWD');
+  if (here !== String(cmd)) return bashDenialSpaces(here, opts);
   const folded = foldedSpaces(cmd);
   return folded === null ? null : bashDenialText(folded, opts);
 }
@@ -1712,11 +1974,13 @@ function bashDenialText(cmd, opts = {}) {
       const deny = bashDenialOf(code, { ...opts, depth: depth + 1 });
       if (deny) return deny;
     }
-    // env -C .. sh -c 'rm -r .zn': the code runs in the folder that env -C enters.
-    if (readings.some((r) => { const at = ofEnvOrGit(r); return r.some((x, k) => at[k] && /^(?:-C|--chdir(?:=.*)?)$/.test(String(x.text))); })) {
+    // cd in; sh -c 'cat ../x' and env -C .. sh -c 'rm -r .zn': the code runs in the folder that the command enters.
+    const entered = cdBasesOf(readings, opts);
+    if (entered.full) return TOO_MANY_MESSAGE;
+    if (entered.moved) {
       const here = path.resolve(opts.cwd || process.cwd());
-      const dirs = cdBasesOf(readings, opts).dirs.filter((d) => path.resolve(d) !== here);
-      if (dirs.length > 20) return TOO_MANY_MESSAGE;
+      const dirs = entered.dirs.filter((d) => path.resolve(d) !== here);
+      if (dirs.length > CD_BASES_FULL / 2) return TOO_MANY_MESSAGE;
       for (const cwd of dirs) {
         for (const code of codes) {
           if (overBudget(opts.budget, 5)) return TOO_SLOW_MESSAGE;
@@ -1743,12 +2007,14 @@ function bashDenialText(cmd, opts = {}) {
   }
   opts.envFileValues = envFileValues;
   opts.dotenvxGetWords = dotenvxGetWords;
-  if (/\$\(|`/.test(text) || words.some((w) => CODE_CMDS_RE.test(bareHead(w.head))) ||
+  for (const w of [...words]) for (const t of programTextFiles(w)) words.push({ text: t, redirectTarget: false, head: '', seq: 0 });
+  const runsCode = words.some((w) => CODE_CMDS_RE.test(bareHead(w.head).toLowerCase())) || readings.some((r) => codeBehindProgram(r, FED_RE.test(text)));
+  if (/\$\(|`/.test(text) || runsCode ||
       (/\.env/i.test(text) && words.some((w) => w.head !== '' && !envFileValues.has(w) && !dotenvReadOnlyWord(w, codes.size > 0)))) {
     const split = [];
     // A plain word already judged read-only on its own (cat .env, source .env, --env-file=.env) is not judged again here: one split
     // token per such word is set aside. A name that also appears in program text (node -e "...'.env'...") is still split and judged.
-    const SPLIT_RE = /[\s'"`$(){};|&<>=,]+/;
+    const SPLIT_RE = /[\s'"`$(){};|&<>=,]+/; // CODE_WORD_RE is the other side of it
     // Only the first reading is counted (the others repeat the same words), and nothing is set aside when a name printed by one
     // program can reach another (a pipe, $( ), xargs, find -exec, read, a loop): echo .env | xargs cp x {} writes .env.
     const accounted = new Map();
@@ -1762,12 +2028,37 @@ function bashDenialText(cmd, opts = {}) {
       if (!envFileValues.has(w) && !dotenvReadOnlyWord(w, codes.size > 0)) continue;
       for (const t of w.text.split(SPLIT_RE)) if (t) accounted.set(t, (accounted.get(t) || 0) + 1);
     }
-    for (const t of text.split(SPLIT_RE)) {
-      if (!t) continue;
-      const n = accounted.get(t);
-      if (n) { accounted.set(t, n - 1); continue; }
-      split.push({ text: t, redirectTarget: false, head: '', seq: 0 });
-    }
+    // A cd is one of the words set aside, so what stands after it is noted here: cd out && node -e "readFileSync('x')" opens out/x.
+    let afterCd = false;
+    const judge = (t, stands) => split.push({ text: t, redirectTarget: false, head: '', seq: 0, afterCd: stands });
+    const homeFolder = opts.home || os.homedir(); // the hooks give no home: it is the one of the account
+    const readCode = (code, first) => {
+      const tokens = [...code.matchAll(CODE_WORD_RE)];
+      const namesHome = CODE_HOME_RE.test(code);
+      for (let k = 0; k < tokens.length; k++) {
+        const t = tokens[k][0];
+        const stands = afterCd;
+        if (first && (/^(?:-C|--chdir|popd|pop-location)$/i.test(t) || CD_CMDS.has(t.toLowerCase()))) afterCd = true;
+        if (!first && /[*?[\]]/.test(t)) continue;
+        const n = first && accounted.get(t);
+        if (n) { accounted.set(t, n - 1); continue; }
+        judge(t, stands);
+        // The backslash of an escaped quote stays on the name before it: python3 -c "open(\".env\")" leaves .env\ here.
+        const bare = t.replace(/\\+$/, '');
+        if (bare && bare !== t && !/[*?[\]]/.test(bare)) judge(bare, stands); // '\(.*[^/]\)' is a regular expression
+        // The code writes the home folder apart: homedir() + '/.aws/credentials', join(homedir(), '.aws', 'credentials').
+        for (const rest of pathsAfterHome(tokens, k, bare, namesHome, code)) judge(homeFolder + rest, stands);
+      }
+    };
+    readCode(text, true);
+    // The shell joins quoted pieces that touch ('open(".e''nv")') and undoes escapes: such a word is read as the program gets it.
+    // A * in it is code or a regular expression there, not a pattern of the shell.
+    const joined = new Set();
+    for (const r of runsCode && /['"]{2}|\\/.test(text) ? readings.slice(0, 2) : []) for (const w of r) if (typeof w.text === 'string' && /['"(\s]/.test(w.text)) joined.add(w.text);
+    // Code that stands in the text as it is was read above, word for word. It is read again
+    // only next to a cd, the home folder or a word that was set aside.
+    const placeCounts = afterCd || accounted.size > 0 || CODE_HOME_RE.test(text) || words.some((w) => CD_CMDS.has(bareHead(w.head).toLowerCase()));
+    for (const code of joined) if (placeCounts || !standsIn(text, code)) readCode(code, false);
     words.push(...split);
     readings.push(split);
   }
@@ -1782,6 +2073,7 @@ function bashDenialText(cmd, opts = {}) {
   // Where a relative .env path may be read from once the command has changed directory (cd app && cat .env).
   // Each reading is followed on its own, so a cd counts once.
   opts.cdBases = cdBasesOf(readings, opts);
+  if (opts.cdBases.full) return TOO_MANY_MESSAGE;
   {
     // The folder of an env -C that -exec or xargs runs is not where the find starts.
     opts.findBases = /(?:env|git)/i.test(text) && /(?:-exec|-ok|xargs)/i.test(text) ? cdBasesOf(readings, opts, true) : null;
@@ -1852,10 +2144,12 @@ function bashDenialText(cmd, opts = {}) {
     if (!m) continue;
     const rest = String(x.text).slice(m[0].length).replace(/^[\\/]+/, '');
     const dirs = new Set([path.resolve(opts.cwd || process.cwd()), ...((opts.cdBases && opts.cdBases.dirs) || []).map((d) => path.resolve(d))]);
-    for (const d of dirs) words.push({ text: path.join(d, rest), head: x.head, redirectTarget: x.redirectTarget, seq: x.seq });
+    for (const d of dirs) words.push({ text: joinTyped(d, rest), head: x.head, redirectTarget: x.redirectTarget, seq: x.seq });
   }
   const mentionsAgents = /\.agents/i.test(text);
   const makesLink = words.some((x) => x.link === true);
+  const linkDeny = farLinkDenial(words, opts, text);
+  if (linkDeny) return linkDeny;
   if (overBudget(opts.budget, 0)) return TOO_SLOW_MESSAGE;
   opts.cmdText = text;
   // A word is classified once per command: each classification resolves the path on disk, and a long command
@@ -1869,6 +2163,17 @@ function bashDenialText(cmd, opts = {}) {
   const cdCredential = new Map();
   // The words that stand after a cd of the command (a name before it is judged where it stands, not in the folder the cd leads to).
   const afterCdKeys = wordsAfterCd(readings);
+  // The folder a cd names is entered, not read; a word of the text inside $( ) counts as one when the text has it only there. The file of a
+  // redirection on a cd (cd . > x) is used like any other.
+  const isCd = (w) => CD_CMDS.has(bareHead(w.head).toLowerCase());
+  const timesOf = (list) => { const n = new Map(); for (const t of list) n.set(t, (n.get(t) || 0) + 1); return n; };
+  let entered = null;
+  const onlyEntered = (w) => {
+    if (w.redirectTarget || (w.head !== '' && !isCd(w))) return false;
+    entered = entered || { all: new Set(readings.flatMap(cdTargets)), cd: timesOf(cdTargets(readings[0]).map((k) => k.slice(k.indexOf(':') + 1))), text: timesOf(readings[readings.length - 1].map((x) => x.text)) };
+    if (w.head !== '') return entered.all.has(w.seq + ':' + w.text);
+    return (entered.cd.get(w.text) || 0) >= (entered.text.get(w.text) || 1);
+  };
   // A word with * ? or [ can match a secret file; the message names a literal file when the command has one too.
   // The command is refused either way, so after a glob only a few more words are resolved on disk to find that file.
   const GLOB_NAME_LOOKAHEAD = 32;
@@ -1887,8 +2192,9 @@ function bashDenialText(cmd, opts = {}) {
   // Each word is judged with `view`, the options of one of its readings. On Windows a word such as /c/x names one place for Git
   // Bash and WSL and another for PowerShell and cmd (pathReadings): it comes back at the end of the list for its literal
   // reading, and either reading can refuse the command.
-  const queue = withGluedDotenvReadings(withEqualsReadings(listed), opts).map((w) => ({ w, view: opts }));
-  for (const { w, view } of queue) {
+  const queue = withGluedDotenvReadings(withEqualsReadings(listed), opts).concat(gluedValues(listed), landedValues(readings, opts, text)).map((w) => ({ w, view: opts }));
+  const linkedSeen = new Set();
+  for (const { w, view, typed } of queue) {
     // --flag=value carries a path too (--kubeconfig=~/.kube/config).
     let text = w.text;
     if (w.atFile) {
@@ -1921,7 +2227,16 @@ function bashDenialText(cmd, opts = {}) {
     const writing = !READ_ONLY_CMDS.has(w.head);
     // After a cd that leads, through a link, into .agents, a writing command works inside the hook folder.
     if (writing && opts.cdBases.agentsDir && !CD_CMDS.has(bareHead(w.head).toLowerCase())) return AGENTS_PROTECTED;
-    if (view === opts) for (const o of pathReadings(text, opts)) if (o !== opts) queue.push({ w, view: o });
+    if (typed) text = typed;
+    else if (view === opts) {
+      for (const o of pathReadings(text, opts)) if (o !== opts) queue.push({ w, view: o });
+      if (text !== w.head && !linkedSeen.has(text) && afterCdKeys.has(w.seq + ':' + (w.typed || w.text)) && !onlyEntered(w)) {
+        linkedSeen.add(text);
+        for (const p of linkedAfterCd(text, opts, w.afterCd !== undefined)) queue.push({ w, view: opts, typed: p });
+        if ((writing || w.redirectTarget) && !path.isAbsolute(text)) for (const p of settingsLinksNamed(text, opts)) queue.push({ w, view: opts, typed: p });
+        if (overBudget(opts.budget, 0)) return TOO_SLOW_MESSAGE;
+      }
+    }
     const seenAs = (view.literal ? 'literal' : 'mapped') + '\0' + text;
     if (!classified.has(seenAs)) {
       if (globDeny && ++afterGlob > GLOB_NAME_LOOKAHEAD) return globDeny;
@@ -1929,8 +2244,8 @@ function bashDenialText(cmd, opts = {}) {
       classified.set(seenAs, classifyWordOnce(text, view));
     }
     let c = classified.get(seenAs);
-    // A cd's own target is not written to (where the cd leads is followed by cdBasesOf).
-    if ((writing || w.redirectTarget) && !CD_CMDS.has(bareHead(w.head).toLowerCase()) &&
+    // The folder a cd names is not written to (where the cd leads is followed by cdBasesOf).
+    if ((w.redirectTarget || (writing && !CD_CMDS.has(bareHead(w.head).toLowerCase()))) &&
         (!c || (c.kind !== 'zn_state' && c.kind !== 'agent_config'))) {
       if (!elsewhereProt.has(text)) {
         if (overBudget(opts.budget, (opts.cdBases && opts.cdBases.dirs.length) || 1)) return TOO_SLOW_MESSAGE;
@@ -1939,6 +2254,7 @@ function bashDenialText(cmd, opts = {}) {
       const e = elsewhereProt.get(text);
       if (e) c = e;
     }
+    if (w.typed && (!c || (c.kind !== 'zn_state' && c.kind !== 'agent_config'))) continue;
     if ((!c || c.kind === 'dotenv' || c.kind === 'keyfile') && (w.git || anyGit)) {
       // git show HEAD:.env, git cat-file -p :app/.env: a secret file read from the repository, not from disk.
       const deny = gitObjectDenial(text, opts) ||
@@ -1972,7 +2288,7 @@ function bashDenialText(cmd, opts = {}) {
       // Segments that are just "." name the same place (.agents/. is the folder itself).
       const t = slash(text).replace(/(?:\/\.)+(?=\/|$)/g, '');
       if ((writing && (AGENT_CONFIG_MENTION_RE.test(t) || agentsDirRisky(t, w))) ||
-          ((writing || w.redirectTarget) && (mentionsAgents || makesLink) && MID_DOTDOT_RE.test(t))) {
+          ((writing || w.redirectTarget) && (mentionsAgents || makesLink) && MID_DOTDOT_RE.test(typed ? slash(w.text) : t))) { // ".." as written, not as zn joined it
         return AGENTS_PROTECTED;
       }
       continue;
@@ -2020,7 +2336,7 @@ function bashDenialText(cmd, opts = {}) {
       if (opts.dotenvxGetWords && opts.dotenvxGetWords.has(w)) return dotenvxGetDenial(text);
       return unprovenEnvWriteDenial(text);
     }
-    if (w.redirectTarget) continue; // appending to .env is a write, not a read
+    if (w.redirectTarget && !(typed && c.kind === 'credential')) continue; // appending to .env is a write, not a read
     // The gpg programs use their own home folder (gpg --homedir ~/.gnupg --list-keys); any other program naming it reads it.
     if (c.reason === GNUPG_DIR_REASON && GPG_FOLDER_PROGRAMS.has(programName(w.head)) && gpgReadOnlyCall(listed, w)) continue;
     let deny;
@@ -3109,8 +3425,120 @@ function gitObjectDenial(text, opts) {
 // Commands that change the directory the rest of the command runs in.
 const CD_CMDS = new Set(['cd', 'chdir', 'pushd', 'sl', 'set-location', 'push-location']);
 // Interpreters and shells whose code argument can name a file inside quotes or brackets.
-const CODE_CMDS_RE = /^(?:python[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua|osascript|pwsh(?:-preview)?|powershell|bash|sh|zsh|dash|ksh|fish|cmd|iex|invoke-expression)(?:\.exe)?$/;
-const CD_BASES_MAX = 16;
+/* Whether a program of the command starts an interpreter with code in its arguments: env node -e "...", uv run python -c "...". The
+   interpreter is then a word and not the command's own name. Without an option that takes code (apt install python) nothing is run. */
+function codeBehindProgram(words, fed) {
+  let seq = null; // the command whose words follow an interpreter
+  let bare = false; // no script after it yet: it reads its code from the input
+  let input = false; // the input is named as the script (python3 - one two): the words after it are arguments
+  let comment = null;
+  for (const w of words) {
+    if (typeof w.text !== 'string' || w.redirectTarget || w.input) continue;
+    if (w.text.startsWith('#')) comment = w.seq; // #!/usr/bin/env bash
+    if (w.seq === comment) continue;
+    if (bare && w.seq !== seq) return true;
+    if (w.head !== '' && w.text !== w.head && CODE_CMDS_RE.test(programName(w.text))) { seq = w.seq; bare = fed; input = false; }
+    else if (seq !== null && w.seq === seq) {
+      if (CODE_OPTION_RE.test(w.text)) return true;
+      // An empty word is what is left of <(echo '...').
+      if (fed && /^(?:|-|\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)$/.test(w.text)) input = true;
+      if (!input && !w.text.startsWith('-') && w.text !== 'run') bare = false; // deno run -, bun run -
+    }
+  }
+  return bare;
+}
+const FED_RE = /(?:^|[^|])\|(?!\|)|<<|<\(/; // a pipe, a here-document, a here-string or a process substitution
+const CODE_WORD_RE = /[^\s'"`$(){};|&<>=,]+/g;
+/* Whether the code is a part of the text that starts and ends where a word of CODE_WORD_RE can start and end. */
+function standsIn(text, code) {
+  const at = text.indexOf(code);
+  if (at < 0) return false;
+  const edge = (c) => c === '' || /[\s'"`$(){};|&<>=,]/.test(c);
+  return edge(text.charAt(at - 1)) && edge(text.charAt(at + code.length));
+}
+/* What code adds to the home folder, from the word at k: the rest of a path as one word, or its parts as up to four words.
+   A folder with another part after it is not judged alone: join(homedir(), '.config', 'app') is not the whole of ~/.config. That
+   folder is never judged alone: ordinary code asks for it all the time, and what is protected in it has a name of its own. */
+function pathsAfterHome(tokens, k, word, namesHome, code) {
+  const whole = /^(?:HOME|%s)?(\/\.[A-Za-z].*)/.exec(word); // $HOME/.zn/config.json, '%s/.zn/config.json' % home
+  const isConfig = /^\/?\.config\/?$/i.test(whole ? whole[1] : word);
+  if (whole && !isConfig) return [whole[1]];
+  if (/^HOME\/./.test(word) && !whole) return [word.slice(4)];
+  if (!namesHome || !(whole || /^\.[A-Za-z]/.test(word))) return [];
+  const start = tokens[k].index;
+  // A name stands at the start of a string. p.parse_args().config, ",".join(x) and "a b .config" name no path.
+  if (!whole && (!/(?:['"`]|\bq[qw]?[({])$/.test(code.slice(Math.max(0, start - 4), start)) || code[start + word.length] === '(')) return [];
+  const out = [whole ? whole[1].replace(/\/$/, '') : `/${word.replace(/\/$/, '')}`];
+  for (let n = k + 1; n < tokens.length && n < k + 12 && out.length < 4; n++) {
+    const part = tokens[n][0].replace(/\\+$/, '');
+    if (part && !/^[/+.]$/.test(part)) out.push(`${out[out.length - 1]}/${part}`);
+    if (/^\.[A-Za-z]/.test(part)) break; // a file whose name starts with a dot, or the next name of a list, which is read on its own
+  }
+  const end = start + word.length;
+  return isConfig || /^[\\'"]+\s*[,/]\s*[\\'"]+/.test(code.slice(end, end + 40)) ? out.slice(1) : out;
+}
+/* The files that the program text of awk or sed opens by itself: getline < "file", print > "file", system("cat file"), w file. */
+function programTextFiles(w) {
+  if (typeof w.text !== 'string' || !w.head || w.text.length > 4096) return [];
+  const name = programName(w.head);
+  const out = [];
+  if (/^[gmn]?awk$/.test(name) && /\bgetline\b|\bsystem\s*\(|[|>]\s*["(]/.test(w.text)) {
+    for (const m of w.text.matchAll(/"([^"\n]*)"/g)) out.push(...m[1].split(/[\s'\\]+/));
+  } else if (/^g?sed$/.test(name)) {
+    for (const m of w.text.matchAll(/(?:^|[\s;{}\/\d$])[wWrR]\s+([^\s;}]+)/g)) out.push(m[1]);
+  }
+  return out.filter((t) => /[./]/.test(t) && !/[*?[\]]/.test(t));
+}
+// The home folder, as code names it.
+const CODE_HOME_RE = /homedir|expanduser|Path\.home|Dir\.home|\bHOME\b|USERPROFILE/;
+// -c, -e, -ne, -pe, -lc, --eval, --print, eval, -Command, /c, also with the code glued to it (-c'...', --eval=...).
+const CODE_OPTION_RE = /^(?:-[A-Za-z]*[ceEpr](?![A-Za-z]*$)|-[A-Za-z]{0,5}[ceEpr]$|--(?:eval|print|run|command|execute)(?:=|$)|eval$|-(?:command|encodedcommand)$|\/[ck]$)/;
+const CODE_CMDS_RE = /^(?:(?:python|pypy|ipython|node|nodejs|ruby|perl|php|lua)[0-9.]*|py|deno|bun|tsx|ts-node(?:-[a-z]+)?|jruby|r|rscript|julia|osascript|pwsh(?:-preview)?|powershell|bash|sh|zsh|dash|ksh|fish|cmd|iex|invoke-expression)(?:\.exe)?$/;
+const CD_BASES_MAX = 16; // above it, folders that are not on disk and lead to the same places are taken as one (oneOfEach)
+const CD_BASES_FULL = 256; // above it, the command is refused
+/* The most ".." a word can have once the shell has expanded it: no end when it has a variable whose value zn does not know, a substitution,
+   or a pattern, a list, a quote or a backslash next to a "." (.{.,x} and .? can be ".."). */
+function upsIn(w, opts) {
+  let t = String(w.text);
+  if (t.includes('$')) {
+    const unknown = opts.unknownVars;
+    if (!unknown || !unknown.size) t = expandEnv(t, opts.env || process.env).text.replace(/\$(?:PWD\b|\{PWD\})/g, '');
+  }
+  if (/[$`]/.test(t) || (t.includes('.') && /[{}*?[\]()'"\\]/.test(t.replace(/\\(?=\.\.(?:\\|$)|\w)/g, '/')))) return Infinity;
+  return t.split('..').length - 1;
+}
+/* One folder of each group of folders that are not on disk and from which every name of the command leads to the same place: the same folder on
+   disk above them, and as many missing names below it. What a missing folder is called counts only when a rule knows the name (.claude,
+   hooks). No folder is left out without another that stands for it, so it does not matter which program of the command makes it.
+   `ups` is how many ".." one word (or one simple command) still to come can have. With `steps` (more cd follow), the folder on disk and
+   the first `ups` missing names below it are kept too: a cd that goes up from a deeper one leads to one of them, or stays as deep. */
+function oneOfEach(dirs, ups, opts, there, steps = false) {
+  const known = ruleNames(opts);
+  const out = new Map();
+  for (const d of dirs) {
+    let key = d;
+    const above = [];
+    if (leadsFar(d) === null && !there(d)) {
+      const names = [];
+      let on = d;
+      for (; !there(on) && path.dirname(on) !== on; on = path.dirname(on)) {
+        if (steps && on !== d) above.push(on);
+        names.unshift(keyOf(path.basename(on)));
+      }
+      const named = known(on, names);
+      // Below more missing folders than there are ".." to come, no name comes back to the disk.
+      const plain = !named.some(Boolean);
+      key = on + '\0' + (plain ? Math.min(names.length, ups + 1) : named.join('/'));
+      if (steps && plain) {
+        if (!out.has(on)) out.set(on, on);
+        above.reverse().slice(0, ups).forEach((a, i) => { const k = on + '\0' + (i + 1); if (!out.has(k)) out.set(k, a); });
+      }
+    }
+    if (!out.has(key)) out.set(key, d);
+  }
+  return [...out.values()];
+}
+
 /* On Windows the `$` of a share name is part of the name, not a variable: the drive share of this machine (\\localhost\c$\...,
    \\127.0.0.1\c$\..., its own name or the ::1 literal; thisMachine) and the WSL file share (\\wsl$\...), in either separator and
    also with the one leading separator the Windows reading of an unquoted word keeps. Those `$` are taken out before a cd target
@@ -3126,12 +3554,14 @@ function withoutShareDollar(target, env) {
 }
 
 function bareHead(h) {
-  return String(h || '').replace(/^\(+/, '');
+  const s = String(h || '');
+  return s.charCodeAt(0) === 40 ? s.replace(/^\(+/, '') : s;
 }
 
 /* The directories a relative path in the command may be read from: the working directory and every place a cd in it
    may lead to (a cd that fails leaves the command where it was, so earlier places stay). `unknown` is set when a cd goes
-   somewhere zn cannot follow (cd -, cd $DIR, cd $(...)); `moved` when the command has any cd at all. */
+   somewhere zn cannot follow (cd -, cd $DIR, cd $(...)): it may also fail, so the places before it stay and a later cd is followed
+   from them. `moved` is set when the command has any cd at all, `full` when it can lead to more places than zn follows. */
 function cdBasesOf(readings, opts, own = false) {
   const home = opts.home || os.homedir();
   const env = opts.env || process.env;
@@ -3140,13 +3570,42 @@ function cdBasesOf(readings, opts, own = false) {
   let unknown = false;
   let moved = false;
   let agentsDir = false;
+  let full = false;
+  const looked = new Map(); // a folder -> whether it is on disk: looked up once for the whole command
+  const there = (d) => { if (!looked.has(d)) { overBudget(opts.budget, 1); looked.set(d, exists(d)); } return looked.get(d); };
+  // Where a cd to `target` leads from `b`: looked up on disk once for the whole command, each at the cost of one look.
+  const known = new Map();
+  const leadsTo = (b, target) => {
+    const key = b + '\0' + target;
+    if (known.has(key)) return known.get(key);
+    overBudget(opts.budget, 1);
+    const lex = path.resolve(b, target);
+    // cd ag, cd -P ag/..: with ag a link into .agents, the real place is the hook folder.
+    const pd = physicalDotDot(target, b);
+    const to = { places: new Set([lex]), agents: false };
+    if (pd) to.places.add(pd);
+    for (const x of pd ? [lex, pd] : [lex]) {
+      const real = realOf(x, process.platform === 'win32' ? fs.realpathSync : fs.realpathSync.native);
+      if (real !== null) to.places.add(real);
+    }
+    for (const x of to.places) if (x !== lex && AGENTS_SEG_RE.test(slash(x)) && !AGENTS_SEG_RE.test(slash(lex))) to.agents = true;
+    known.set(key, to);
+    return to;
+  };
   for (const words of readings) {
-    if (unknown) break;
+    if (full) break;
     let bases = [cwd];
     // The places before the last cd: cd - and popd lead back there (every place visited stays in `all`).
     let before = null;
     const elsewhere = ofEnvOrGit(words, own);
-    for (let k = 0; k < words.length && !unknown; k++) {
+    let rest = null;
+    const toCome = (k) => {
+      if (!rest) { rest = new Array(words.length + 1).fill(0); for (let i = words.length - 1; i >= 0; i--) rest[i] = Math.max(rest[i + 1], upsIn(words[i], opts)); }
+      return rest[k + 1];
+    };
+    // The home folder too: cd $(true) and cd $UNSET go there. It is only where a later cd starts from.
+    const lost = (t) => { unknown = true; before = bases; if (/[$`]/.test(t) && !bases.includes(home)) bases = [...bases, home]; };
+    for (let k = 0; k < words.length; k++) {
       // Found by its text, not by the command's head, so { cd x; ... } and if cd x; then ... count too.
       // env -C DIR, env --chdir=DIR and git -C DIR run the rest of the command in DIR, like a cd.
       let chdir = null;
@@ -3154,7 +3613,7 @@ function cdBasesOf(readings, opts, own = false) {
       // popd returns to the place before the last cd or pushd of this command; without one it leads where zn cannot see.
       if (word === 'popd' || word === 'pop-location') {
         moved = true;
-        if (!before) { unknown = true; continue; }
+        if (!before) { lost(''); continue; }
         const back = before;
         before = bases;
         bases = [...new Set([...bases, ...back])];
@@ -3168,13 +3627,15 @@ function cdBasesOf(readings, opts, own = false) {
         if (chdir === null || chdir === '') continue;
       }
       moved = true;
-      // Each cd followed costs its new places; past the budget, the rest cannot be followed.
-      if (overBudget(opts.budget, bases.length)) { unknown = true; break; }
+      // Past the budget, the rest cannot be followed (leadsTo spends it).
+      if (overBudget(opts.budget, 1)) { full = true; break; }
       // The target: the next word of the same simple command that is not an option (cd -P dir, Set-Location -Path dir).
       let t = chdir !== null ? chdir.replace(/^["']|["']$/g, '') : '~';
       for (let j = k + 1; chdir === null && j < words.length && words[j].seq === words[k].seq; j++) {
-        const x = words[j].text.replace(/^["']|["']$/g, '').replace(/[;)}]+$/, '');
-        if (!x || (x.startsWith('-') && x !== '-')) continue;
+        const bare = words[j].text.replace(/^["']|["']$/g, '');
+        const x = /\{[^{}]*,[^{}]*\}$/.test(bare) ? bare : bare.replace(/[;)}]+$/, ''); // cd {a,b} keeps its braces
+        if (!x || words[j].redirectTarget || words[j].input || (x.startsWith('-') && x !== '-')) continue; // cd <x in: x is no folder
+        if (/^\/d$/i.test(x) && words[j + 1] && words[j + 1].seq === words[k].seq) continue; // cd /d DIR of cmd: an option, not drive D
         t = x;
         break;
       }
@@ -3188,35 +3649,53 @@ function cdBasesOf(readings, opts, own = false) {
       const expandedTarget = t === '-' ? '-' : expandEnv(expandHome(t, home), env).text;
       // The $ of a local share name (c$ of \\localhost\c$, wsl$ of \\wsl$) is part of the name (withoutShareDollar): such a cd is
       // followed, so the place it leads to is judged. Any other $ is a folder zn cannot follow.
-      if (expandedTarget === '-' || /[$`*?[{]/.test(withoutShareDollar(expandedTarget, env))) { unknown = true; continue; }
+      const dollarless = withoutShareDollar(expandedTarget, env);
+      if (expandedTarget === '-' || /[$`]/.test(dollarless)) { lost(dollarless); continue; }
+      // cd d? and cd {a,b} enter what the shell makes of them, or fail: each folder they can name is followed from every place.
+      let named = null;
+      if (/[*?[{]/.test(dollarless)) {
+        unknown = true;
+        const lists = expandBraces(expandedTarget);
+        if (!lists) { full = true; break; }
+        named = lists.filter(Boolean).flatMap((x) => (/[*?[]/.test(x) ? bases.flatMap((b) => namesOnDisk(winSpelled(x).text, b, opts.budget, true).map((n) => n.path)) : [x]));
+      }
       // A Windows spelling (/c/x, //c/x) is mapped to the drive form first. One that names no drive is a folder zn cannot follow.
       const spelledTarget = winSpelled(expandedTarget);
-      if (spelledTarget.unresolved) { unknown = true; continue; }
+      if (spelledTarget.unresolved) { lost(''); continue; }
       // PowerShell and cmd enter `cd /c/x` literally (C:\c\x), Git Bash, Cygwin and WSL as C:\x: both places are bases.
-      const targets = [spelledTarget.text];
-      if (process.platform === 'win32' && spelledTarget.text !== expandedTarget) targets.push(expandedTarget);
-      const next = new Set(bases);
-      for (const target of targets) for (const b of bases) {
-        const lex = path.resolve(b, target);
-        next.add(lex);
-        // cd ag, cd -P ag/..: with ag a link into .agents, the real place is the hook folder.
-        const pd = physicalDotDot(target, b);
-        const real = new Set();
-        if (pd) real.add(pd);
-        for (const x of pd ? [lex, pd] : [lex]) { const there = realOf(x, fs.realpathSync); if (there !== null) real.add(there); }
-        for (const x of real) {
-          if (x === lex) continue;
-          next.add(x);
-          if (AGENTS_SEG_RE.test(slash(x)) && !AGENTS_SEG_RE.test(slash(lex))) agentsDir = true;
-        }
+      const targets = named || [spelledTarget.text];
+      if (!named && process.platform === 'win32' && spelledTarget.text !== expandedTarget) targets.push(expandedTarget);
+      let next = new Set(bases);
+      for (const target of new Set(targets)) for (const b of path.isAbsolute(target) ? [cwd] : bases) {
+        const to = leadsTo(b, target);
+        for (const x of to.places) next.add(x);
+        if (to.agents) agentsDir = true;
       }
-      if (next.size > CD_BASES_MAX) { unknown = true; continue; }
+      if (next.size > CD_BASES_MAX) {
+        next = new Set(oneOfEach(next, toCome(k), opts, there, true));
+        if (overBudget(opts.budget, 0)) { full = true; break; }
+      }
+      if (next.size > CD_BASES_FULL) { full = true; break; }
       before = bases;
       bases = [...next];
       for (const d of bases) all.add(d);
     }
   }
-  return { dirs: [...all], unknown, moved, agentsDir };
+  let dirs = [...all];
+  if (dirs.length > CD_BASES_MAX && !full) {
+    if (overBudget(opts.budget, 0)) full = true;
+    else {
+      // Here each name is used from the folder it stands in: only the ".." of one simple command count.
+      let ups = 0;
+      for (const words of readings) {
+        const bySeq = new Map();
+        for (const w of words) bySeq.set(w.seq, (bySeq.get(w.seq) || 0) + upsIn(w, opts));
+        ups = Math.max(ups, ...bySeq.values());
+      }
+      dirs = oneOfEach(dirs, ups, opts, there);
+    }
+  }
+  return { dirs, unknown: unknown || full, moved, agentsDir, full };
 }
 
 /* A .env path the working directory alone does not settle: one built while the command runs ($DIR/.env, $(...)/.env),
@@ -3236,7 +3715,7 @@ function dotenvElsewhereOf(text, opts, kind = 'dotenv') {
   const expanded = expandEnv(expandHome(text, home), env).text;
   const placed = resolvedOrDeny(text, opts);
   if (placed.deny) return placed.deny;
-  const missing = !exists(placed.abs);
+  const missing = !placed.places.some(exists);
   // $DIR/.env with a variable zn does not know, or a path whose start is the output of another command
   // (`cat $(echo app)/.env` leaves the word /.env right after the closing bracket).
   const cmdText = opts.cmdText || '';

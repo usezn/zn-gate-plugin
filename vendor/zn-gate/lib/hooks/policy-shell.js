@@ -12,11 +12,11 @@
 // In parentheses, so Node.js compiles it with the file and the compile cache keeps it.
 module.exports = (function policyShell(deps) {
   const {
-    fs, os, path, outsideRel, dotenv, markers, znCommand, expandHome, slash, PRIVATE_KEY_RE, KEY_SCAN_BYTES,
+    fs, os, path, leadsFar, farPlace, outsideRel, dotenv, markers, znCommand, expandHome, slash, PRIVATE_KEY_RE, KEY_SCAN_BYTES,
     DOTENV_SCAN_BYTES, GPG_PROGRAMS, GPG_SECRET_EXPORT_RE, GPG_SECRET_EXPORT_MESSAGE, GPG_AGENT_WORD_RE,
     GPG_AGENT_HIDDEN_INPUT_RE, GPG_AGENT_RUN_OPTION_RE, GPG_AGENT_SAFE_CONTROL, GPG_AGENT_HIDDEN_INPUT_MESSAGE, keyOf,
     expandEnv, contextOf, homeRelClass, CD_READ_KINDS, ZN_STATE_NAME_RE, CRED_HOME_DIRS, winSpelled, bothReadings,
-    UNRESOLVED_MESSAGE, resolvedOrDeny, classifyPath, GLOB_RE, expandBraces, GLOB_WORK_MAX, globOnDisk, classifyWord,
+    UNRESOLVED_MESSAGE, resolvedOrDeny, joinTyped, placesOf, classifyPath, GLOB_RE, expandBraces, GLOB_WORK_MAX, globOnDisk, classifyWord,
     overBudget, NOT_A_FILE, readHead, credentialDenial, agentConfigDenial, instructionWriteNotice,
     INSTRUCTION_WRITERS, INSTRUCTION_DEST_LAST, commandWordAt, programWriteTargets, SHELL_PATCH_WRITES_RE,
     HOME_TOKEN_NAME_RE, globClass,
@@ -55,7 +55,7 @@ function credentialAfterCd(text, opts) {
   const classifyAt = (p) => (glob ? classifyWord(p, opts) : classifyPath(p, opts));
   // A folder zn followed is judged first: a match there does not depend on the cd zn cannot follow.
   for (const b of places) {
-    const p = path.join(b, text);
+    const p = joinTyped(b, text);
     const c = classifyAt(p);
     if (!c || !CD_READ_KINDS.has(c.kind)) continue;
     // A key file is judged by what it holds in the folder the cd leads to (not in the folder the command starts in): a private key
@@ -80,7 +80,7 @@ function credentialAfterCd(text, opts) {
     const znHome = contextOf(opts).znHome;
     if (znHome) znDirs.push(znHome);
     for (const d of znDirs) {
-      const c = classifyPath(path.join(d, text), opts);
+      const c = classifyPath(joinTyped(d, text), opts);
       if (c && c.kind === 'zn_state') return { cls: c, viaUnknown: true };
     }
   }
@@ -90,7 +90,7 @@ function credentialAfterCd(text, opts) {
   for (const f of creds.files) guesses.push(path.dirname(f));
   for (const d of creds.dirs) guesses.push(d);
   for (const b of guesses) {
-    const c = classifyAt(path.join(b, text));
+    const c = classifyAt(joinTyped(b, text));
     if (c && c.kind === 'credential') return { cls: c, viaUnknown: true };
   }
   return null;
@@ -110,25 +110,40 @@ function readDenialOnce(p, opts) {
   if (c.kind === 'dotenv') {
     const r = resolvedOrDeny(p, opts);
     if (r.deny) return r.deny;
-    const abs = r.abs;
-    const head = readHead(abs, DOTENV_SCAN_BYTES);
-    if (head === null) return null; // missing file: nothing to protect
-    // Not a regular file (a FIFO), or too big to check whole: refused rather than read.
-    let text = head === NOT_A_FILE ? null : Buffer.from(head, 'latin1').toString('utf8');
-    if (text !== null && Buffer.byteLength(head, 'latin1') >= DOTENV_SCAN_BYTES) text = null;
-    const plain = text === null ? [] : dotenv.plainSecretNames(text);
-    if (text !== null && plain.length === 0) return null;
-    const left = plain.length
-      ? ' Still holding a value: ' + plain.slice(0, 10).join(', ') + (plain.length > 10 ? ' and ' + (plain.length - 10) + ' more' : '') + '.'
-      : '';
-    return 'zn: ' + path.basename(abs) + ' holds plain-text secrets, and secret values never go to the model (rule: secret-file:dotenv).' + left + ' Ask the user to run `' +
-      znCommand('env shadow ' + path.basename(abs)) + '` in their terminal: it moves the values to the local vault and leaves __ZN_<NAME>__ markers you can read and use.' +
-      (plain.length ? ' A value that is too short for that stays in the file: store it with `' + znCommand('secret set <NAME>') + '` and write __ZN_<NAME>__ in its place.' : '');
+    for (const abs of r.places) {
+      const deny = dotenvContentDenial(abs, opts);
+      if (deny) return deny;
+    }
+    return null;
   }
   if (c.kind === 'zn_state') return vaultMessage(opts);
   if (c.kind === 'unresolved') return UNRESOLVED_MESSAGE;
   if (c.kind === 'keyfile') return keyFileDenial(p, c, opts);
   return credentialDenial(p, c);
+}
+
+/** The refusal for a .env file that holds a value (or cannot be checked whole), judged by what is in it. */
+function dotenvContentDenial(abs, opts) {
+  const head = readHead(abs, DOTENV_SCAN_BYTES);
+  if (head === null) return null; // missing file: nothing to protect
+  // Not a regular file (a FIFO), or too big to check whole: refused rather than read.
+  let text = head === NOT_A_FILE ? null : Buffer.from(head, 'latin1').toString('utf8');
+  if (text !== null && Buffer.byteLength(head, 'latin1') >= DOTENV_SCAN_BYTES) text = null;
+  if (head === NOT_A_FILE && leadsFar(abs) !== null) return farFileDenial(abs) + ' (rule: secret-file:dotenv)';
+  const plain = text === null ? [] : dotenv.plainSecretNames(text);
+  if (text !== null && plain.length === 0) return null;
+  const left = plain.length
+    ? ' Still holding a value: ' + plain.slice(0, 10).join(', ') + (plain.length > 10 ? ' and ' + (plain.length - 10) + ' more' : '') + '.'
+    : '';
+  return 'zn: ' + path.basename(abs) + ' holds plain-text secrets, and secret values never go to the model (rule: secret-file:dotenv).' + left + ' Ask the user to run `' +
+    znCommand('env shadow ' + path.basename(abs)) + '` in their terminal: it moves the values to the local vault and leaves __ZN_<NAME>__ markers you can read and use.' +
+    (plain.length ? ' A value that is too short for that stays in the file: store it with `' + znCommand('secret set <NAME>') + '` and write __ZN_<NAME>__ in its place.' : '');
+}
+
+/** The refusal for a file on another computer whose name says it can hold a secret. */
+function farFileDenial(abs) {
+  return 'zn: ' + path.basename(abs) + ' is on ' + farPlace(leadsFar(abs)) + ', and zn does not look at a file there before the call is approved, so it cannot tell whether it holds a secret.' +
+    ' Ask the user to copy it into the project if you need it.';
 }
 
 /* A .pem, .key or .p8 file: refused when it holds a private key, allowed when it is a certificate or a public key. */
@@ -142,9 +157,12 @@ function keyFileDenial(p, c, opts) {
   }
   const r = resolvedOrDeny(p, opts);
   if (r.deny) return r.deny;
-  const text = readHead(r.abs, KEY_SCAN_BYTES);
-  if (text === null) return null; // missing file: nothing to protect
-  if (text === NOT_A_FILE || PRIVATE_KEY_RE.test(text)) return credentialDenial(p, c);
+  for (const abs of r.places) {
+    const text = readHead(abs, KEY_SCAN_BYTES);
+    if (text === null) continue; // missing file: nothing to protect
+    if (text === NOT_A_FILE && leadsFar(abs) !== null) return farFileDenial(abs) + ' (rule: secret-file:credential)';
+    if (text === NOT_A_FILE || PRIVATE_KEY_RE.test(text)) return credentialDenial(p, c);
+  }
   return null;
 }
 
@@ -161,11 +179,14 @@ function keyFileGlobDenial(p, c, opts) {
     // A Windows spelling (/c/x/*.pem, //c/x/*.pem) is mapped to the drive form before the folder is listed.
     const spelledAlt = winSpelled(expandEnv(expandHome(alt, ctx.home), opts.env || ctx.env).text, opts);
     if (spelledAlt.unresolved) return credentialDenial(p, broad);
-    const abs = slash(path.resolve(opts.cwd || ctx.cwd, spelledAlt.text));
-    const hits = globOnDisk(abs, opts.budget);
-    if (hits === 'too-slow') return TOO_SLOW_MESSAGE;
-    if (hits === 'too-broad') return credentialDenial(p, broad);
-    for (const hit of hits || []) {
+    const hits = [];
+    for (const place of placesOf(spelledAlt.text, opts.cwd || ctx.cwd)) {
+      const found = globOnDisk(slash(place), opts.budget);
+      if (found === 'too-slow') return TOO_SLOW_MESSAGE;
+      if (found === 'too-broad') return credentialDenial(p, broad);
+      if (found) hits.push(...found);
+    }
+    for (const hit of hits) {
       const hc = classifyPath(hit, { ...opts, ctx });
       if (!hc || hc.kind !== 'keyfile') continue;
       if (overBudget(opts.budget, 1)) return TOO_SLOW_MESSAGE;
@@ -338,34 +359,45 @@ function scanFirstCommand(cmd, posix = false) {
 
 // `>` or `>>` as a word of its own, with an optional fd or `*` (PowerShell: all streams) in front.
 const REDIRECT_OP_WORD_RE = /^(?:[0-9]*|\*)(?:>\||>>?)$/;
-// The same operator glued to the end of a word (`x>` in `echo x> file`), read on the raw source so a quoted ">" is not one.
-const GLUED_END_RE = /(?<![\\<>&])(?:>\||>>?)$/;
-// The read-write operator `<>` at the end of a word (`1<>`, `{fd}<>`, `x<>`): the next word is the file it opens for writing.
-const RW_END_RE = /<>$/;
 // What can stand in front of a redirect operator without being a word of its own: a file descriptor, `*` (PowerShell:
 // all streams) or a bash `{name}` descriptor.
 const REDIRECT_FD_PREFIX_RE = /^(?:[0-9]*|\*|\{[A-Za-z_][A-Za-z0-9_]*\})$/;
+// A redirection operator, the longest one first. `out`: the word after it is a file that is written (<> opens it for both).
+const REDIRECT_OP_RE = /<<<|<<-?|<>|<|>>|>\||>/y;
+const WRITES_RE = /^(?:>>|>\||>|<>)$/;
 /**
- * `x>file`, `x>>file`, `"x">file`: find the first `>` of a raw word that is neither quoted nor escaped, in one pass
- * over the word. Returns {at, len} (the operator) or null when the word holds no such operator, has `<` before it,
- * or the operator is a descriptor copy (`>&2`) or the end of the word (a redirect whose target is the next word).
+ * Every redirection operator of a raw word that is neither quoted nor escaped, in order: `cat<a>b`, `x 2>a<b`, `<<E>f`, `{fd}>f`.
+ * Returns null when there is none, or { before, ops: [{ op, out, target }] }: the text before the first operator ('' when it is only a
+ * descriptor), and the raw text up to the next operator ('' when the file is the next word). With `winSep` a backslash is a path
+ * separator, as in PowerShell and cmd.exe, and escapes nothing.
  */
-function gluedRedirect(raw) {
+function redirectionsOf(raw, winSep = false) {
+  if (!/[<>]/.test(raw)) return null;
+  const ops = [];
+  let before = '';
+  let from = 0;
   let quote = null;
+  const close = (at) => {
+    const text = raw.slice(from, at);
+    if (ops.length) ops[ops.length - 1].target = text; else before = REDIRECT_FD_PREFIX_RE.test(text) ? '' : text;
+  };
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (quote === "'") { if (ch === "'") quote = null; continue; }
-    if (ch === '\\') { i++; continue; }
+    if (ch === '\\' && !winSep) { i++; continue; }
     if (quote === '"') { if (ch === '"') quote = null; continue; }
     if (ch === "'" || ch === '"') { quote = ch; continue; }
-    if (ch === '<') return null;
-    if (ch !== '>') continue;
-    const len = raw[i + 1] === '>' || raw[i + 1] === '|' ? 2 : 1; // `>|` overrides noclobber
-    const next = raw[i + len];
-    if (i === 0 || next === undefined || next === '&' || next === '>') return null;
-    return { at: i, len };
+    if (ch !== '<' && ch !== '>') continue;
+    REDIRECT_OP_RE.lastIndex = i;
+    const op = REDIRECT_OP_RE.exec(raw)[0];
+    close(i);
+    ops.push({ op, out: WRITES_RE.test(op), target: '' });
+    from = i + op.length;
+    i = from - 1;
   }
-  return null;
+  if (!ops.length) return null;
+  close(raw.length);
+  return { before, ops };
 }
 // The text of a piece of a raw word, quotes removed the way the scanner removes them.
 function dequoteFragment(frag, posix) {
@@ -413,6 +445,7 @@ const DOTENV_CASCADE = '.env.*';
 const DOTENV_TEMPLATE_RE = /\.(?:example|sample|template)$/i;
 // null when the folder cannot be listed (a folder that does not exist has no files).
 function cascadeFilesIn(dir) {
+  if (leadsFar(path.resolve(dir)) !== null) return null; // on another computer: not listed before the call is approved
   try {
     return fs.readdirSync(dir).filter((n) => /^\.env\..+/i.test(n) && !DOTENV_TEMPLATE_RE.test(n));
   } catch (e) { return e && (e.code === 'ENOENT' || e.code === 'ENOTDIR') ? [] : null; }
@@ -479,7 +512,7 @@ function agentsDirRiskyRe(t) {
 }
 const AGENTS_DIR_ANY_RE = /(?:^|[\/\s"'=:])\.agents(?:\/|$|[\s"';&|)])/i;
 // Commands that make a link: through a link, ".." no longer means what it says, so any mention of .agents counts.
-const LINK_CMDS = new Set(['ln', 'mklink']);
+const LINK_CMDS = new Set(['ln', 'gln', 'link', 'mklink']);
 
 const AGENTS_SEG_RE = /(^|\/)\.agents(\/|$)/i;
 // A word like ag/../hooks.json: ".." after a name, which a link can turn into a path outside the folder it seems to be in.
@@ -504,6 +537,67 @@ function mayHaveAtFiles(words) {
   });
 }
 
+/**
+ * Where a command that makes a link puts it, from the words after the program: the last operand or the -t folder of ln and cp, the first
+ * operand of mklink, every word of New-Item that is not the target. '.' when the words name no place. A drive letter that subst or net use
+ * gives to a folder of this computer is such a place too: what is on the letter is then a protected folder under another name.
+ */
+// The parameters of New-Item that take a value which is no place (-Target, -Value, -ItemType, -Type, -Name and the common ones).
+const NEW_ITEM_VALUE_RE = /^(?:ta\w*|va\w*|i\w*|ty\w*|n\w*|cr\w*|er\w*|ea|ev|o\w*|warningv\w*|warninga\w*|wa|wv|pi\w*|pv)$/i;
+const NEW_ITEM_LINK_RE = /symboliclink|junction|hardlink/i;
+// Programs that put a link that exists somewhere else: every operand is returned, and it is a link's place when another one is a link.
+const MOVE_CMDS = new Set(['mv', 'gmv', 'move', 'move-item', 'mi', 'cp', 'gcp', 'rsync', 'copy-item', 'cpi']);
+// Programs that give a drive letter to a share, and a share that is a folder of this computer.
+const MAP_CMDS = new Set(['net', 'new-psdrive', 'ndr', 'new-smbmapping']);
+const OWN_SHARE_RE = /^[\\/]{1,2}(?:localhost(?![\w.-])|127\.\d|[^\\/]+[\\/][a-z]\$)/i;
+const GOES_TO_CMDS = new Set(['cd', 'chdir', 'sl', 'pushd', 'set-location', 'push-location']);
+function linkPlaces(head, rest) {
+  if (head === 'cmd') {
+    const at = rest.findIndex((x) => /^(?:mklink|subst|move)$/i.test(x));
+    return at < 0 ? [] : linkPlaces(rest[at].toLowerCase(), rest.slice(at + 1));
+  }
+  // cd Z:\; New-Item ... and cd "Z:\"; New-Item ...: a shell reading joins \ and what follows, so the second command is found in the words of the cd.
+  if (GOES_TO_CMDS.has(head)) {
+    rest = rest.join(' ').split(/[\s;"']+/);
+    for (let i = 0; i < rest.length; i++) {
+      const m = /(?:^|[:\\/])(new-item|ni|mklink|subst)$/i.exec(rest[i]);
+      if (m && (!/^n/i.test(m[1]) || NEW_ITEM_LINK_RE.test(rest.join(' ')))) return linkPlaces(m[1].toLowerCase(), rest.slice(i + 1));
+    }
+    return [];
+  }
+  if (MOVE_CMDS.has(head)) {
+    const operands = rest.map((x) => x.replace(/^--?[a-z-]+[:=]/i, '')).filter((x) => x && !/^(?:-|\/[a-z]+$)/i.test(x));
+    return Object.assign(operands, { moved: true });
+  }
+  if (head === 'mklink') return rest.filter((x) => !/^\/[dhj]$/i.test(x)).slice(0, 1);
+  if (head === 'subst') return rest.length > 1 && !/^\/d$/i.test(rest[1]) ? [rest[0]] : [];
+  if (MAP_CMDS.has(head)) {
+    const letter = rest.find((x) => /^[a-z]:?$/i.test(x));
+    return letter && rest.some((x) => OWN_SHARE_RE.test(x)) && (head !== 'net' || /^use$/i.test(rest[0])) ? [letter[0] + ':'] : [];
+  }
+  if (head === 'fsutil') return /^hardlink$/i.test(rest[0] || '') ? rest.slice(2, 3) : [];
+  if (head === 'new-item' || head === 'ni') {
+    const places = [];
+    for (let i = 0; i < rest.length; i++) {
+      const named = /^-([a-z]+)(?::(.*))?$/i.exec(rest[i]);
+      if (!named) { places.push(...rest[i].split(',')); continue; }
+      const isPath = /^pat?h?$/i.test(named[1]);
+      if (!isPath && !NEW_ITEM_VALUE_RE.test(named[1])) continue; // a switch: the next word is a place
+      const value = named[2] !== undefined ? named[2] : rest[++i];
+      if (isPath && value) places.push(...value.split(','));
+    }
+    return places.length ? places : ['.'];
+  }
+  const operands = [];
+  for (let i = 0; i < rest.length; i++) {
+    const dir = /^(?:--target-directory=|-[a-z]*t)(.*)$/.exec(rest[i]);
+    if (dir && dir[1]) return [dir[1]];
+    if (dir || rest[i] === '--target-directory') return rest.slice(i + 1, i + 2);
+    if (!rest[i].startsWith('-') && rest[i]) operands.push(rest[i]);
+  }
+  return operands.length > 1 ? operands.slice(-1) : ['.'];
+}
+
 function markLinkWords(readings) {
   for (const r of readings) {
     let i = 0;
@@ -524,9 +618,10 @@ function markLinkWords(readings) {
       const rest = clean.slice(k + 1);
       const link = LINK_CMDS.has(head) ||
         ((head === 'cp' || head === 'gcp') && rest.some((x) => /^-[A-Za-z]*[sl][A-Za-z]*$/.test(x) || x === '--symbolic-link' || x === '--link')) ||
-        ((head === 'new-item' || head === 'ni') && rest.some((x) => /symboliclink|junction|hardlink/i.test(x))) ||
+        ((head === 'new-item' || head === 'ni') && rest.some((x) => NEW_ITEM_LINK_RE.test(x))) ||
         (head === 'cmd' && rest.some((x) => LINK_CMDS.has(x.toLowerCase())));
       if (link) for (let m = i; m < j; m++) r[m].link = true;
+      if (link || GOES_TO_CMDS.has(head) || MOVE_CMDS.has(head) || MAP_CMDS.has(head) || /^(?:subst|fsutil|cmd)$/.test(head)) r[i].linkPlaces = linkPlaces(link && head !== 'cmd' && /p$/.test(head) ? 'ln' : head, rest);
       i = j;
     }
   }
@@ -916,8 +1011,12 @@ const TOO_NESTED_MESSAGE = 'zn: this command nests shell code (sh -c "sh -c ..."
 const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'mksh', 'fish', 'csh', 'tcsh', 'rbash']);
 const SHELL_C_FLAG_RE = /^-[A-Za-z]*c[A-Za-z]*$/;
 
+// Called several times for each word of a command, so it makes no list of the parts.
 function programName(text) {
-  return String(text).replace(/^\(+/, '').split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+  let s = String(text);
+  if (s.charCodeAt(0) === 40) s = s.replace(/^\(+/, '');
+  s = s.slice(Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\')) + 1).toLowerCase();
+  return s.endsWith('.exe') ? s.slice(0, -4) : s;
 }
 
 // Shells, PowerShell and cmd: when a wrapper chain does not resolve, the first of these words followed by code still counts.
@@ -996,13 +1095,13 @@ const BRACE_LAUNCHERS = new Set(['eval', 'iex', 'invoke-expression', 'watch', 'e
 
   return {
     gpgSecretExportDenial, credentialAfterCd, readDenial, keyFileDenial, writeDenial, mcpPathDenial, writtenByProgram,
-    instructionWriteInPatch, scanFirstCommand, REDIRECT_OP_WORD_RE, GLUED_END_RE, RW_END_RE, REDIRECT_FD_PREFIX_RE,
-    gluedRedirect, dequoteFragment, SIMPLE_COMMANDS_MAX, commandName, READ_ONLY_CMDS, ENV_FILE_OPTION_PROGRAMS,
+    instructionWriteInPatch, scanFirstCommand, REDIRECT_OP_WORD_RE,
+    redirectionsOf, dequoteFragment, SIMPLE_COMMANDS_MAX, commandName, READ_ONLY_CMDS, ENV_FILE_OPTION_PROGRAMS,
     DOTENV_RUNNERS, DOTENV_DEFAULT_FILE, DOTENV_CASCADE, cascadeFilesIn, DOTENVX_NO_LOAD_SUBS, DOTENVX_KEYS_SUBS,
     DOTENV_KEYS_FILE, DOTENVX_KNOWN_SUBS, DOTENV_VALUE_OPTIONS, PACKAGE_RUNNERS, PACKAGE_RUNNER_PAIRS,
     PACKAGE_RUNNER_PAIR_HEADS, PACKAGE_RUNNER_FLAGS, PLAIN_NAME_RE, dotenvReadOnlyWord, AGENT_CONFIG_MENTION_RE,
     agentsDirRiskyRe, AGENTS_DIR_ANY_RE, AGENTS_SEG_RE, MID_DOTDOT_RE, AGENTS_PROTECTED, mayRunCurl, mayHaveAtFiles,
-    markLinkWords, RESERVED_WORDS, ASSIGNMENT_RE, wrapWithZnRun, scanPowerShell, wrapPowerShell, hasNetworkSignals,
+    markLinkWords, linkPlaces, RESERVED_WORDS, ASSIGNMENT_RE, wrapWithZnRun, scanPowerShell, wrapPowerShell, hasNetworkSignals,
     ZN_NAME_RE, ZN_ADMIN_RE, npmExecInit, XARGS_AUDIT_RE, refreshCommand, SHELL_SCAN_CAP, vaultMessage, TOO_LONG_MESSAGE,
     CHECK_BUDGET_MS, TOO_MANY_MESSAGE, CHECK_BUDGET_DISK, TOO_SLOW_MESSAGE, shellPatchMessage, SHELL_CODE_DEPTH,
     TOO_NESTED_MESSAGE, SHELL_NAMES, programName, FALLBACK_LAUNCHERS, FALLBACK_HEAVY_MAX, launcherCodes,
