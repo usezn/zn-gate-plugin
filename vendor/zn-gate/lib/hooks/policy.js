@@ -25,14 +25,14 @@ const { outsideRel } = require('../path-outside');
 const dotenv = require('../broker/dotenv');
 const { hookStopAssignedIn, preloadAssignedIn, obscureLoaderKeyIn, loaderNameMentionedIn, shellDotenvWrite, OPAQUE_WRITE, PRELOAD_WRITE_NAMES } = require('../loader-env');
 const markers = require('../broker/markers');
-const { exists, realOf, targetsOf, withLookups } = require('../broker/files');
+const { exists, leadsFar, farPlace, realOf, targetsOf, textPath, textTargetOf, withLookups } = require('../broker/files');
 const { znCommand, cliName } = require('../zn-command');
 
 // Version of the policy rules (credential paths, zn home, secret commands,
 // command wrapping). Bump it when a rule changes; see CONTRIBUTING.md.
 const shellVars = require('../shell-vars');
 const { normalizeWin32Spelling } = require('../win-path');
-const POLICY_RULES_VERSION = '2026-12-22.9';
+const POLICY_RULES_VERSION = '2026-12-27.8';
 
 // The rest of the policy lives in these modules, loaded here in this order (each one uses only the ones above it).
 const {
@@ -41,7 +41,7 @@ const {
   GPG_AGENT_HIDDEN_INPUT_RE, GPG_AGENT_RUN_OPTION_RE, GPG_AGENT_SAFE_CONTROL, GPG_AGENT_HIDDEN_INPUT_MESSAGE,
   ENV_REF_RE, keyOf, expandEnv, contextOf, withContext, homeRelClass, protectedElsewhere, CD_READ_KINDS, ZN_STATE_NAME_RE,
   CRED_HOME_DIRS, CD_READ_EXTRA, CD_NOT_READ, winSpelled, pathReadings, bothReadings, UNRESOLVED_MESSAGE, resolvedOf,
-  resolvedOrDeny, physicalDotDot, classifyPath, GLOB_RE, expandBraces, braceWords, braceShellWords, globClassEnd,
+  resolvedOrDeny, joinTyped, inFolder, linkedAfterCd, settingsLinksNamed, namesOnDisk, ruleNames, forCommand, placesOf, openedPlace, physicalDotDot, classifyPath, GLOB_RE, expandBraces, braceWords, braceShellWords, globClassEnd,
   globClassSource, globRegExp, GLOB_WORK_MAX, globClass, globOnDisk, classifyWord, classifyWordOnce, namesDotenv,
   overBudget, NOT_A_FILE, readHead,
   credentialDenial, agentConfigDenial, loaderEnvWriteDenial, unprovenEnvWriteDenial, dotenvxGetDenial,
@@ -50,12 +50,12 @@ const {
   SHELL_PATCH_WRITES_RE, HOME_TOKEN_NAME_RE, thisMachine,
 } = require('./policy-paths')({
   fs, os, path, hookStopAssignedIn, preloadAssignedIn, obscureLoaderKeyIn, OPAQUE_WRITE, PRELOAD_WRITE_NAMES,
-  exists, realOf, targetsOf, znCommand, normalizeWin32Spelling,
+  exists, leadsFar, realOf, targetsOf, textPath, textTargetOf, znCommand, normalizeWin32Spelling,
 });
 const {
   gpgSecretExportDenial, credentialAfterCd, readDenial, keyFileDenial, writeDenial, mcpPathDenial, writtenByProgram,
-  instructionWriteInPatch, scanFirstCommand, REDIRECT_OP_WORD_RE, GLUED_END_RE, RW_END_RE, REDIRECT_FD_PREFIX_RE,
-  gluedRedirect, dequoteFragment, SIMPLE_COMMANDS_MAX, commandName, READ_ONLY_CMDS, ENV_FILE_OPTION_PROGRAMS,
+  instructionWriteInPatch, scanFirstCommand, REDIRECT_OP_WORD_RE,
+  redirectionsOf, dequoteFragment, SIMPLE_COMMANDS_MAX, commandName, READ_ONLY_CMDS, ENV_FILE_OPTION_PROGRAMS,
   DOTENV_RUNNERS, DOTENV_DEFAULT_FILE, DOTENV_CASCADE, cascadeFilesIn, DOTENVX_NO_LOAD_SUBS, DOTENVX_KEYS_SUBS,
   DOTENV_KEYS_FILE, DOTENVX_KNOWN_SUBS, DOTENV_VALUE_OPTIONS, PACKAGE_RUNNERS, PACKAGE_RUNNER_PAIRS,
   PACKAGE_RUNNER_PAIR_HEADS, PACKAGE_RUNNER_FLAGS, PLAIN_NAME_RE, dotenvReadOnlyWord, AGENT_CONFIG_MENTION_RE,
@@ -66,11 +66,11 @@ const {
   TOO_NESTED_MESSAGE, SHELL_NAMES, programName, FALLBACK_LAUNCHERS, FALLBACK_HEAVY_MAX, launcherCodes,
   BRACE_LAUNCHERS, WIN_SEPARATOR_BEFORE_WILDCARD_RE, WIN_SEPARATOR_READING,
 } = require('./policy-shell')({
-  fs, os, path, outsideRel, dotenv, markers, znCommand, expandHome, slash, PRIVATE_KEY_RE, KEY_SCAN_BYTES,
+  fs, os, path, leadsFar, farPlace, outsideRel, dotenv, markers, znCommand, expandHome, slash, PRIVATE_KEY_RE, KEY_SCAN_BYTES,
   DOTENV_SCAN_BYTES, GPG_PROGRAMS, GPG_SECRET_EXPORT_RE, GPG_SECRET_EXPORT_MESSAGE, GPG_AGENT_WORD_RE,
   GPG_AGENT_HIDDEN_INPUT_RE, GPG_AGENT_RUN_OPTION_RE, GPG_AGENT_SAFE_CONTROL, GPG_AGENT_HIDDEN_INPUT_MESSAGE, keyOf,
   expandEnv, contextOf, homeRelClass, CD_READ_KINDS, ZN_STATE_NAME_RE, CRED_HOME_DIRS, winSpelled, bothReadings,
-  UNRESOLVED_MESSAGE, resolvedOrDeny, classifyPath, GLOB_RE, expandBraces, GLOB_WORK_MAX, globOnDisk, classifyWord,
+  UNRESOLVED_MESSAGE, resolvedOrDeny, joinTyped, placesOf, classifyPath, GLOB_RE, expandBraces, GLOB_WORK_MAX, globOnDisk, classifyWord,
   overBudget, NOT_A_FILE, readHead, credentialDenial, agentConfigDenial, instructionWriteNotice, INSTRUCTION_WRITERS,
   INSTRUCTION_DEST_LAST, commandWordAt, programWriteTargets, SHELL_PATCH_WRITES_RE,
   HOME_TOKEN_NAME_RE, globClass,
@@ -79,14 +79,14 @@ const {
   allWords, adminCommand, shellCodesOf, stripHeredocs, bashDenial, decodeAnsiC, GIT_WRAPPERS, SKIPPED_PROGRAM_RE,
   skipWrapper, gitStart, adminDenial, foldedSpaces,
 } = require('./policy-commands')({
-  fs, os, path, exists, realOf, withLookups, outsideRel, loaderNameMentionedIn, shellDotenvWrite, OPAQUE_WRITE, znCommand, cliName, DIR_STACK_RE,
+  fs, os, path, exists, leadsFar, farPlace, realOf, withLookups, outsideRel, loaderNameMentionedIn, shellDotenvWrite, OPAQUE_WRITE, znCommand, cliName, DIR_STACK_RE,
   expandHome, slash, GNUPG_DIR_REASON, GPG_FOLDER_PROGRAMS, gpgReadOnlyCall, gpgSecretExportDenial, keyOf, expandEnv,
   contextOf, protectedElsewhere, credentialAfterCd, CD_READ_EXTRA, CD_NOT_READ, winSpelled, pathReadings, bothReadings,
-  UNRESOLVED_MESSAGE, resolvedOrDeny, physicalDotDot, classifyPath, expandBraces, braceShellWords, globRegExp,
+  UNRESOLVED_MESSAGE, resolvedOrDeny, joinTyped, linkedAfterCd, settingsLinksNamed, namesOnDisk, ruleNames, forCommand, placesOf, openedPlace, physicalDotDot, classifyPath, expandBraces, braceShellWords, globRegExp,
   classifyWordOnce, namesDotenv, readDenial,
   overBudget, keyFileDenial, credentialDenial, agentConfigDenial, unprovenEnvWriteDenial, dotenvxGetDenial,
-  dotenvShellWriteDenial, writtenByProgram, instructionWriteInWords, instructionWriteInPatch, scanFirstCommand,
-  REDIRECT_OP_WORD_RE, GLUED_END_RE, RW_END_RE, REDIRECT_FD_PREFIX_RE, gluedRedirect, dequoteFragment,
+  dotenvShellWriteDenial, writtenByProgram, commandWordAt, instructionWriteInWords, instructionWriteInPatch, scanFirstCommand,
+  REDIRECT_OP_WORD_RE, redirectionsOf, dequoteFragment,
   SIMPLE_COMMANDS_MAX, commandName, READ_ONLY_CMDS, ENV_FILE_OPTION_PROGRAMS, DOTENV_RUNNERS, DOTENV_DEFAULT_FILE,
   DOTENV_CASCADE, cascadeFilesIn, DOTENVX_NO_LOAD_SUBS, DOTENVX_KEYS_SUBS, DOTENV_KEYS_FILE, DOTENVX_KNOWN_SUBS,
   DOTENV_VALUE_OPTIONS, PACKAGE_RUNNERS, PACKAGE_RUNNER_PAIRS, PACKAGE_RUNNER_PAIR_HEADS, PACKAGE_RUNNER_FLAGS,
@@ -857,6 +857,10 @@ module.exports = {
   POLICY_RULES_VERSION,
   mcpPathDenial,
   resolvedOf,
+  joinTyped,
+  inFolder,
+  placesOf,
+  openedPlace,
   WRAPPER_NAMES: new Set(Object.keys(GIT_WRAPPERS)),
   skipWrapper,
   gitStart,

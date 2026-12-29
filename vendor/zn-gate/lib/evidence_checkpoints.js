@@ -6,7 +6,7 @@ const path = require('path');
 const { readRegularText } = require('./safe-write');
 const crypto = require('crypto');
 // Loaded on first use: most calls run no other program, and a hook is a new process each time.
-const execFileSync = (...args) => require('child_process').execFileSync(...args);
+const { execFileSync } = require('./programs');
 
 const ALGORITHM = 'ed25519+ml-dsa-65';
 const ED25519_SPKI_LEN = 44;

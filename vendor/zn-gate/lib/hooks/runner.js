@@ -52,7 +52,7 @@ const { setTimeLimit, clearTimeLimit, timed, timedModule } = require('./time-lim
 let policyModule = null;
 const policy = new Proxy({}, { get: (_, name) => (policyModule || (policyModule = timedModule(require('./policy'))))[name] });
 const markers = require('../broker/markers');
-const { gitStatusOf } = require('../broker/files');
+const { gitStatusOf, leadsFar, realOf, farPlace, nearTo } = require('../broker/files');
 const deps = require('../deps');
 const { envFlag } = require('../env-flag');
 const { shQuote, SH_QUOTE_ESCAPE, portablePath } = require('../shell-quote');
@@ -523,7 +523,7 @@ function canaryPathHit(ev, st, opts) {
   for (const k of ['paths', 'alsoPaths', 'scanDirs']) if (Array.isArray(input[k])) paths.push(...input[k]);
   for (const k of ['path', 'scanDir']) if (typeof input[k] === 'string') paths.push(input[k]);
   const ti = ev.raw && typeof ev.raw === 'object' && ev.raw.tool_input && typeof ev.raw.tool_input === 'object' ? ev.raw.tool_input : {};
-  if (ev.tool === 'glob' && typeof ti.pattern === 'string') paths.push(path.join(typeof input.path === 'string' ? input.path : String(ev.cwd || '.'), ti.pattern));
+  if (ev.tool === 'glob' && typeof ti.pattern === 'string') paths.push(policy.joinTyped(typeof input.path === 'string' ? input.path : String(ev.cwd || '.'), ti.pattern));
   const isCred = (p, o) => { const c = policy.classifyWord(p, o); return !!(c && c.kind === 'credential'); };
   for (const p of paths) {
     if (typeof p !== 'string' || !p) continue;
@@ -1087,7 +1087,16 @@ function withEgress(res, eg) {
  * Used for a search tool and, when an adapter lists the folders a shell search covers, for that command.
  */
 function searchFolderAsk(dirs, pathOpts) {
+  const seen = new Set();
   for (const dir of Array.isArray(dirs) ? dirs : [dirs]) {
+    const far = leadsFar(dir);
+    if (far !== null) {
+      return { decision: 'ask', message: 'zn: this search covers a folder on ' + farPlace(far) + ', which zn does not list before the call is approved, and matching lines are not hidden in this agent. Approve only if that folder holds no secrets.' };
+    }
+    // One folder under two names is read once.
+    const real = realOf(dir, fs.realpathSync.native) || dir;
+    if (seen.has(real)) continue;
+    seen.add(real);
     let names = [];
     try { names = fs.readdirSync(dir).slice(0, 5000); } catch (_) { names = []; }
     for (const n of names) {
@@ -1163,9 +1172,46 @@ const PATCH_ANY_MARKER_RE = /^\*\*\* (?:Add File|Update File|Delete File|Move to
 
 const READ_CAP = 4000000;
 
+/** Reads the files a path as typed can be (policy.placesOf): the texts of those that are there. Throws when one cannot be read, or when none is there. */
+function readPlaces(base, typed) {
+  const texts = [];
+  let missing = null;
+  for (const file of policy.placesOf(typed, base)) {
+    try { texts.push(readRegularFile(file)); } catch (err) {
+      if (!(err && err.code === 'ENOENT')) throw err;
+      missing = err;
+    }
+  }
+  if (!texts.length) throw missing;
+  return texts;
+}
+
+/** Whether git leaves out every file a path as typed can be: a value is put back only then. */
+function outsideGit(base, typed) {
+  return policy.placesOf(typed, base).every((file) => ['ignored', 'outside'].includes(gitStatusOf(file)));
+}
+
+/* Makes the working folder of the call the one the system enters. Returns the other folder that its text can name (a ".." after a link), or null. */
+function settleFolder(ev) {
+  if (typeof ev.cwd !== 'string' || !/(^|[\\/])\.\.([\\/]|$)/.test(ev.cwd)) return null;
+  const places = policy.placesOf(ev.cwd, process.cwd());
+  ev.cwd = policy.openedPlace(ev.cwd, process.cwd());
+  return places.length > 1 ? places[0] : null; // one place on Windows, which starts a program in the folder of the text
+}
+
+/* The decision on a call whose working folder can be two (settleFolder): it is judged in both, and the stricter answer stands. */
+async function decideInFolders(ev, other, d, agentId, opts) {
+  const res = await decidePreChecked(ev, d, agentId, opts);
+  if (!other || res.decision === 'deny') return res;
+  const there = await decidePreChecked({ ...ev, cwd: other, input: ev.input && { ...ev.input } }, d, agentId, opts);
+  const rank = (x) => DECISION_RANK[x.decision] || 0;
+  return rank(there) > rank(res) ? there : res;
+}
+
 // Reads a file for an edit judgement without trusting what it is: opened without blocking, it must be a regular file under the cap
 // (a FIFO, a device such as /dev/zero, a directory or a link to one throws), and at most the cap is read from it.
 function readRegularFile(file) {
+  if (leadsFar(file) !== null) throw new Error('on another computer: not opened before the call is approved');
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
   try {
     const st = fs.fstatSync(fd);
@@ -1271,15 +1317,19 @@ function writtenTextsOf(ev, p, cwd, pathOpts) {
   const editsGiveFile = !anyBody || hasBody;
   if (edits.length) {
     try {
-      let body = readRegularFile(path.resolve(base, String(p)));
-      for (const e of edits) {
-        if (e.oldS === null || e.newS === null) { out.unresolved = true; break; }
-        if (!e.oldS) continue; // nothing to find: only what is written counts
-        const at = body.indexOf(e.oldS);
-        if (at < 0 || (!e.all && body.indexOf(e.oldS, at + 1) >= 0)) { out.unresolved = true; break; }
-        body = e.all ? body.split(e.oldS).join(e.newS) : body.slice(0, at) + e.newS + body.slice(at + e.oldS.length);
+      const left = [];
+      // The path can name two files (readPlaces): what the edit leaves in each one is judged.
+      for (let body of readPlaces(base, String(p))) {
+        for (const e of edits) {
+          if (e.oldS === null || e.newS === null) { out.unresolved = true; break; }
+          if (!e.oldS) continue; // nothing to find: only what is written counts
+          const at = body.indexOf(e.oldS);
+          if (at < 0 || (!e.all && body.indexOf(e.oldS, at + 1) >= 0)) { out.unresolved = true; break; }
+          body = e.all ? body.split(e.oldS).join(e.newS) : body.slice(0, at) + e.newS + body.slice(at + e.oldS.length);
+        }
+        left.push(body);
       }
-      if (!out.unresolved) { out.push(body); if (editsGiveFile) out.complete = true; }
+      if (!out.unresolved) { out.push(...left); if (editsGiveFile) out.complete = true; }
     } catch (err) {
       // A file that does not exist yet: only what is written counts. Any other failure leaves the result unknown.
       if (!(err && err.code === 'ENOENT')) out.unresolved = true;
@@ -1486,15 +1536,17 @@ function patchResultFor(patch, p, base) {
       res.bodies.push(body.map((l) => l.slice(1)).join('\n') + '\n');
       continue;
     }
-    let text;
+    let texts;
     try {
-      text = readRegularFile(path.resolve(base, head[2].trim()));
+      texts = readPlaces(base, head[2].trim());
     } catch (err) {
-      if (err && err.code === 'ENOENT' && moveTo === null) text = '';
+      if (err && err.code === 'ENOENT' && moveTo === null) texts = [''];
       else { res.unresolved = true; continue; }
     }
-    const applied = applyHunks(text, body);
-    if (applied === null) res.unresolved = true; else res.bodies.push(applied);
+    for (const text of texts) {
+      const applied = applyHunks(text, body);
+      if (applied === null) res.unresolved = true; else res.bodies.push(applied);
+    }
   }
   return res;
 }
@@ -1569,7 +1621,7 @@ async function decidePre(ev, d, agentId, opts) {
     if (deny) return { decision: 'deny', message: deny };
   }
   if (tool === 'grep' && input.scanDir) {
-    const ask = searchFolderAsk(input.scanDir, pathOpts);
+    const ask = searchFolderAsk([...new Set([input.scanDir, ...policy.placesOf(String(input.path || input.scanDir), ev.cwd || process.cwd())])], pathOpts);
     if (ask) return ask;
   }
   let instructionAsk = null;
@@ -1752,8 +1804,7 @@ async function decidePre(ev, d, agentId, opts) {
     const asked = (r) => (instructionAsk ? { ...r, decision: 'ask', soft: false, confirm: true, message: (r.message ? r.message + ' ' : '') + instructionAsk } : r);
     const withMarkers = input.texts.filter((t) => markers.findMarkers(t.value).length);
     if (withMarkers.length === 0) return asked({ decision: 'allow' });
-    const status = input.path ? gitStatusOf(path.resolve(ev.cwd || process.cwd(), input.path)) : 'unknown';
-    const destination = status === 'ignored' || status === 'outside' ? 'write_ignored' : 'write_tracked';
+    const destination = input.path && outsideGit(ev.cwd || process.cwd(), input.path) ? 'write_ignored' : 'write_tracked';
     const ctx = await ctxFor(ev, d, agentId, destination);
     const updates = [];
     let restored = 0;
@@ -3056,15 +3107,20 @@ async function handle(adapter, rawEvent, opts = {}) {
   let decision;
   const d = lazyDeps(opts);
   try {
+    // The folders of the session, not one that a tool call asks for: the cwd of Cursor and of Codex is the folder of the command (Codex runs the
+    // hook in the folder of the session), and Antigravity sends none.
+    const own = rawEvent && typeof rawEvent === 'object' ? rawEvent : {};
+    nearTo([['codex', 'cursor', 'antigravity'].includes(adapter.id) ? null : own.cwd].concat(own.workspace_roots, own.workspacePaths));
     ev = timed(() => adapter.normalize(rawEvent));
     // An adapter that could not read part of a call says so in ev.unreadable, and its block carries that text.
     if (ev && typeof ev.unreadable === 'string' && ev.unreadable !== require('../messages').UNREADABLE_FILE_ADDRESS) ev.unreadable += ' ' + formatChangeStep(adapter.id);
     if (ev && ev.event) guardNativeText(ev);
+    const otherFolder = ev && ev.event ? settleFolder(ev) : null;
     await injectTestFault();
     // The decision stays an allow (nothing zn registered for names this event), but the person is told how to update.
     if (!ev || !ev.event) decision = unknownEventDecision(adapter.id);
-    else if (ev.event === 'pre_tool' && ev.permissionRequest && adapter.id === 'claude-code') decision = await decidePermission(ev, d, adapter.id, opts);
-    else if (ev.event === 'pre_tool') { if (adapter.id === 'claude-code') recordConfigBaseline(ev, opts); decision = unreadablePre(ev, adapter.id) || await decidePreChecked(ev, d, adapter.id, opts); }
+    else if (ev.event === 'pre_tool' && ev.permissionRequest && adapter.id === 'claude-code') decision = otherFolder ? { decision: 'allow' } : await decidePermission(ev, d, adapter.id, opts);
+    else if (ev.event === 'pre_tool') { if (adapter.id === 'claude-code') recordConfigBaseline(ev, opts); decision = unreadablePre(ev, adapter.id) || await decideInFolders(ev, otherFolder, d, adapter.id, opts); }
     else if (ev.event === 'post_tool') decision = await decidePost(ev, d, adapter.id, opts);
     else if (ev.event === 'user_prompt') { if (adapter.id === 'claude-code') recordConfigBaseline(ev, opts); decision = await decidePrompt(ev, d, adapter.id); }
     else if (ev.event === 'stop') decision = await decideStop(ev, d, adapter.id, opts);
@@ -3654,7 +3710,7 @@ const LATE_FILES = ['agents/launcher.js', 'canary.js', 'instruction-signatures.j
 // The rules of the hooks and what they require. hooks_rules_late.test.js compares this list with what a require of policy.js loads.
 const RULE_FILES = [
   'hooks/policy.js', 'hooks/policy-paths.js', 'hooks/policy-shell.js', 'hooks/policy-commands.js', 'hooks/level-readings.js', 'loader-env.js',
-  'path-outside.js', 'shell-vars.js', 'win-path.js', 'zn-command.js', 'exe.js', 'broker/dotenv.js', 'broker/files.js', 'broker/markers.js',
+  'path-outside.js', 'shell-vars.js', 'win-path.js', 'zn-command.js', 'exe.js', 'broker/dotenv.js', 'broker/files.js', 'broker/markers.js', 'programs.js',
 ];
 
 /**
@@ -3747,6 +3803,7 @@ function armSupervisor(agentId, state) {
 }
 
 async function main(args, readText = readStdin) {
+  require('./far-guard').installFarGuard();
   const state = { stopEvent: false, agentId: args[0] };
   watchStdout(state);
   stdinText = '';

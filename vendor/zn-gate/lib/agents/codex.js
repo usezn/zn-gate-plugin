@@ -8,7 +8,7 @@
  *
  *  hooks.json in ~/.codex/ ($CODEX_HOME) or <repo>/.codex/:
  *    { "hooks": { "<Event>": [ { "matcher": "<regex on tool_name>",
- *                                "hooks": [ { "type": "command", "command": "...", "timeout": <s> } ] } ] } }
+ *                                "hooks": [ { "type": "command", "command": "...", "timeout": <s>, "onFailure": "block" } ] } ] } }
  *  Non-managed hooks run only after the user trusts them in Codex (/hooks);
  *  a changed hook needs trusting again. Project hooks also need the
  *  project's .codex/ layer to be trusted.
@@ -406,6 +406,13 @@ function hookGroups(handler) {
  * caller keeps the plain command.
  */
 function handlerFor(opts = {}) {
+  const make = commandFor(opts);
+  // Codex 0.173.0 and later then block a tool call whose hook fails or is late; 0.172.0 loads the file, ignores the key and runs the call
+  // (both run). Only on PreToolUse, the one event the release notes name.
+  return (event) => (event === 'PreToolUse' ? { ...make(event), onFailure: 'block' } : make(event));
+}
+
+function commandFor(opts) {
   const base = { type: 'command', timeout: HOOK_TIMEOUT_S, statusMessage: HOOK_STATUS };
   const plain = () => ({ ...base, command: cfg.hookCommand(id, opts), commandWindows: cfg.hookCommandWindows(id, opts) });
   if (opts.command) return plain;

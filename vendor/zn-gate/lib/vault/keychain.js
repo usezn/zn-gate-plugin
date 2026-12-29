@@ -22,7 +22,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawnSync } = require('../programs');
 const store = require('./store');
 const { CODES, znError } = require('../errors');
 const messages = require('../messages');

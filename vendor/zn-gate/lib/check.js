@@ -1265,6 +1265,10 @@ async function checkAgent(spec, ctx) {
       res.pluginFault = false;
     }
   }
+  if (spec.id === 'codex' && installed && res.where === userFile) {
+    const late = hookEntries(readJson(userFile), spec.id).some((e) => e.event === 'PreToolUse' && e.onFailure !== 'block' && parseCommand(e.command, spec.id));
+    if (late) res.notes.push('its tool-call hook has no "onFailure": "block", so Codex runs a call when the hook fails or is late; run `zn hooks install codex` again and approve the hooks with /hooks (Codex 0.173.0 or later reads it)');
+  }
   if (spec.id === 'codex' && installed && !res.problem) {
     // Codex requirements, its managed configuration or the user's config.toml can turn every hook off.
     let p = [];

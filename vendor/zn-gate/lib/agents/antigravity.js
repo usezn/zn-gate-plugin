@@ -42,7 +42,7 @@
  */
 
 const fs = require('fs');
-const { spawnSync } = require('child_process');
+const { spawnSync } = require('../programs');
 const { fileURLToPath } = require('url');
 const { MAX_NEST_DEPTH, MAX_NEST_NODES } = require('../nest-limits');
 const os = require('os');
@@ -230,7 +230,7 @@ function searchOf(words) {
  */
 function homeOf(t) {
   // A leading ~ is the home folder the hook sees, not a folder named "~". On Windows ~\ counts too.
-  if (t === '~' || t.startsWith('~/')) return path.join(os.homedir(), t.slice(1));
+  if (t === '~' || t.startsWith('~/')) return policy.joinTyped(os.homedir(), t.slice(2));
   if (process.platform === 'win32' && t.startsWith('~\\')) return path.join(os.homedir(), t.slice(2).replace(/\\/g, '/'));
   return t;
 }
@@ -241,7 +241,12 @@ function otherTilde(t) {
 }
 
 function searchScan(command, cwd) {
-  const origin = path.resolve(cwd);
+  // A working folder with a ".." after a link can be two folders: the search is read from both.
+  const scans = policy.placesOf(cwd, process.cwd()).map((origin) => searchScanFrom(command, origin));
+  return { dirs: [...new Set(scans.flatMap((s) => s.dirs))], ask: (scans.find((s) => s.ask) || { ask: null }).ask };
+}
+
+function searchScanFrom(command, origin) {
   const found = new Set();
   const result = { dirs: found, ask: null };
   // state: { main: the folder after every cd, bases: Set of candidates }
@@ -261,8 +266,7 @@ function searchScan(command, cwd) {
         if (target && (/[$`]/.test(target) || otherTilde(target))) state.unknown = true;
         else if (target && target !== '-' && !/[*?[{~]/.test(target.replace(/^~(?=\/|$)/, ''))) {
           const t = homeOf(target);
-          state.bases.add(path.resolve(state.main, t));
-          state.bases.add(path.resolve(origin, t));
+          for (const b of [state.main, origin]) for (const at of policy.placesOf(t, b)) state.bases.add(at);
           state.main = path.resolve(state.main, t);
         }
         continue;
@@ -280,9 +284,10 @@ function searchScan(command, cwd) {
       if (state.bases.size > SEARCH_BASES_MAX) { result.ask = 'long'; return ''; }
       if (state.unknown || s.targets.some((t) => /[$`]/.test(t) || otherTilde(t))) { result.ask = 'unknown'; return ''; }
       for (const b of state.bases) {
-        const base = s.dir ? path.resolve(b, s.dir) : b;
-        if (s.targets.length) for (const t of s.targets) found.add(path.resolve(base, homeOf(t)));
-        else found.add(base);
+        for (const base of s.dir ? policy.placesOf(s.dir, b) : [b]) {
+          if (s.targets.length) for (const t of s.targets) for (const at of policy.placesOf(homeOf(t), base)) found.add(at);
+          else found.add(base);
+        }
       }
     }
     return rest;

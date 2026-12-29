@@ -87,8 +87,8 @@ function resolveExecutable(argv0, env) {
   if (!name) return null;
   for (const c of candidates(name, env)) {
     try {
-      const st = fs.statSync(c);
-      if (!st.isFile()) continue;
+      const st = fs.statSync(c, { throwIfNoEntry: false }); // no error is made for each of the hundreds of names on a long PATH
+      if (!st || !st.isFile()) continue;
       if (!isWin) fs.accessSync(c, fs.constants.X_OK);
       return { path: c, real: fs.realpathSync(c) };
     } catch (_) { /* next */ }
@@ -101,7 +101,8 @@ function whichSync(cmd, pathValue) {
   if (hasPathSeparator(cmd)) return fs.existsSync(cmd) ? path.resolve(cmd) : null;
   for (const c of candidates(cmd, { PATH: pathValue, PATHEXT: process.env.PATHEXT })) {
     try {
-      if (fs.statSync(c).isFile()) return c;
+      const st = fs.statSync(c, { throwIfNoEntry: false });
+      if (st && st.isFile()) return c;
     } catch (_) { /* keep looking */ }
   }
   return null;
